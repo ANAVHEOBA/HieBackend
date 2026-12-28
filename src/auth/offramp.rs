@@ -1992,7 +1992,12 @@ pub(super) async fn submit_send(
 #[serde(rename_all = "camelCase")]
 struct LinqOnrampRequest<'a> {
     customer_ref: &'a str,
-    amount_stable_coin: f64,
+    // Linq spells the NGN field "amountNGN" (not camelCase "amountNgn"). Send
+    // exactly one of the two; `skip_serializing_if` omits the unused one.
+    #[serde(rename = "amountNGN", skip_serializing_if = "Option::is_none")]
+    amount_ngn: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amount_stable_coin: Option<f64>,
     currency: &'a str,
     wallet_address: &'a str,
     rate: f64,
@@ -2211,7 +2216,14 @@ fn valid_sui_address(address: &str) -> bool {
 
 #[derive(Deserialize)]
 pub(super) struct CreateOnrampRequest {
-    amount_stablecoin: f64,
+    /// Exactly one of these. `amount_ngn` (recommended): the user pays this
+    /// exact naira amount and Linq derives the crypto, absorbing its fee into
+    /// the conversion. `amount_stablecoin`: the caller fixes the crypto amount
+    /// and Linq derives the (larger, fee-inclusive) naira total.
+    #[serde(default)]
+    amount_ngn: Option<f64>,
+    #[serde(default)]
+    amount_stablecoin: Option<f64>,
     /// Which asset to receive: "xlm" (native), "stellar" (USDC on Stellar),
     /// or "sui" (USDC on Sui).
     coin: String,
@@ -2250,13 +2262,15 @@ pub(super) async fn create_onramp(
         _ => return Err(AuthError::OnrampInvalidInput("unsupported_coin")),
     };
 
-    if !(req.amount_stablecoin > 0.0 && req.amount_stablecoin.is_finite()) {
-        return Err(AuthError::OnrampInvalidInput("amount_must_be_positive"));
-    }
-    // USDC (Stellar + Sui) is capped at $1000/order per Linq.
-    if is_usdc && req.amount_stablecoin > 1000.0 {
-        return Err(AuthError::OnrampInvalidInput("amount_exceeds_cap"));
-    }
+    // Exactly one of amount_ngn / amount_stablecoin, and it must be positive.
+    let (amount_ngn, amount_stablecoin) = match (req.amount_ngn, req.amount_stablecoin) {
+        (Some(_), Some(_)) => return Err(AuthError::OnrampInvalidInput("amount_ambiguous")),
+        (None, None) => return Err(AuthError::OnrampInvalidInput("amount_required")),
+        (Some(value), None) | (None, Some(value)) if !(value > 0.0 && value.is_finite()) => {
+            return Err(AuthError::OnrampInvalidInput("amount_must_be_positive"));
+        }
+        (ngn, stable) => (ngn, stable),
+    };
 
     let treasury = state
         .stellar
@@ -2287,6 +2301,19 @@ pub(super) async fn create_onramp(
             .ok_or(AuthError::OnrampInvalidInput("rate_required_for_xlm"))?
     };
 
+    // USDC (Stellar + Sui) is capped at $1000/order per Linq. In NGN mode the
+    // USD size is the naira amount divided by the rate.
+    if is_usdc {
+        let usd = match (amount_stablecoin, amount_ngn) {
+            (Some(stable), _) => stable,
+            (_, Some(ngn)) => ngn / rate,
+            _ => 0.0,
+        };
+        if usd > 1000.0 {
+            return Err(AuthError::OnrampInvalidInput("amount_exceeds_cap"));
+        }
+    }
+
     let idempotency_key = req
         .idempotency_key
         .as_deref()
@@ -2299,8 +2326,8 @@ pub(super) async fn create_onramp(
     // concurrent retry can't double-create (the onramp API has no idempotency).
     let row_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO onramp_orders
-             (id, user_id, idempotency_key, chain, coin, wallet_address, amount_stablecoin, rate, currency, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'NGN', 'initiated')
+             (id, user_id, idempotency_key, chain, coin, wallet_address, amount_stablecoin, amount_ngn, rate, currency, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'NGN', 'initiated')
          ON CONFLICT (user_id, idempotency_key) DO NOTHING
          RETURNING id",
     )
@@ -2310,7 +2337,8 @@ pub(super) async fn create_onramp(
     .bind(chain)
     .bind(display_coin)
     .bind(wallet_address)
-    .bind(req.amount_stablecoin.to_string())
+    .bind(amount_stablecoin.map(|v| v.to_string()))
+    .bind(amount_ngn.map(|v| v.to_string()))
     .bind(rate.to_string())
     .fetch_optional(&state.pool)
     .await?;
@@ -2335,7 +2363,8 @@ pub(super) async fn create_onramp(
             "/b2b/onramp",
             &LinqOnrampRequest {
                 customer_ref: &customer_ref,
-                amount_stable_coin: req.amount_stablecoin,
+                amount_ngn,
+                amount_stable_coin: amount_stablecoin,
                 currency: "NGN",
                 wallet_address,
                 rate,
