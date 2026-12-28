@@ -22,7 +22,10 @@ async fn main() -> anyhow::Result<()> {
     // HIE_BIND_ADDR still drives dev.
     let bind_addr = match env::var("PORT") {
         Ok(port) if !port.trim().is_empty() => format!("0.0.0.0:{}", port.trim()),
-        _ => env::var("HIE_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into()),
+        // No PORT: use an explicit HIE_BIND_ADDR for local dev, else bind
+        // 0.0.0.0:8080 so a container host that doesn't inject PORT is still
+        // reachable (never loopback by default).
+        _ => env::var("HIE_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into()),
     };
     let stellar_rpc_url = env::var("HIE_STELLAR_RPC_URL")
         .unwrap_or_else(|_| hie_backend::DEFAULT_MAINNET_RPC_URL.into());
