@@ -67,7 +67,14 @@ async fn main() -> anyhow::Result<()> {
         &stellar_rpc_url,
         google,
     )?;
-    hie_backend::MIGRATOR
+    // Neon's pooled endpoint (pgBouncer, transaction mode) does not hold the
+    // session-level advisory lock sqlx's migrator takes to serialise concurrent
+    // migrators. A crashed deploy can then leave an orphaned lock on a pooled
+    // backend that hangs every later boot at MIGRATOR.run forever. We run a
+    // single replica, so disable the lock — migrations still apply in order.
+    let mut migrator = sqlx::migrate!();
+    migrator.set_locking(false);
+    migrator
         .run(&pool)
         .await
         .context("failed to apply PostgreSQL migrations")?;
