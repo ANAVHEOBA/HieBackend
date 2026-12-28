@@ -16,7 +16,14 @@ async fn main() -> anyhow::Result<()> {
     let origin =
         Url::parse(&env::var("HIE_WEBAUTHN_ORIGIN").context("HIE_WEBAUTHN_ORIGIN is required")?)
             .context("HIE_WEBAUTHN_ORIGIN is not a valid URL")?;
-    let bind_addr = env::var("HIE_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
+    // Render (and most PaaS) inject PORT and require binding 0.0.0.0, not
+    // loopback. When PORT is present it wins, so a stale HIE_BIND_ADDR in the
+    // hosting env can't pin us to 127.0.0.1; locally, with no PORT, an explicit
+    // HIE_BIND_ADDR still drives dev.
+    let bind_addr = match env::var("PORT") {
+        Ok(port) if !port.trim().is_empty() => format!("0.0.0.0:{}", port.trim()),
+        _ => env::var("HIE_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into()),
+    };
     let stellar_rpc_url = env::var("HIE_STELLAR_RPC_URL")
         .unwrap_or_else(|_| hie_backend::DEFAULT_MAINNET_RPC_URL.into());
     let google = match (
