@@ -110,13 +110,13 @@ impl Linq {
         if status.is_success() {
             response.json::<R>().await.map_err(LinqError::Decode)
         } else {
-            let message = response
-                .json::<ApiError>()
-                .await
-                .ok()
-                .map(|error| error.message)
+            let api = response.json::<ApiError>().await.ok();
+            let message = api
+                .as_ref()
+                .map(|error| error.message.clone())
                 .filter(|message| !message.is_empty());
-            Err(LinqError::Api { status, message })
+            let code = api.and_then(|error| (!error.code.is_empty()).then_some(error.code));
+            Err(LinqError::Api { status, message, code })
         }
     }
 
@@ -139,13 +139,13 @@ impl Linq {
         } else {
             // Error bodies are documented as {"message": "..."}; tolerate a
             // body that is not that shape by dropping the message.
-            let message = response
-                .json::<ApiError>()
-                .await
-                .ok()
-                .map(|error| error.message)
+            let api = response.json::<ApiError>().await.ok();
+            let message = api
+                .as_ref()
+                .map(|error| error.message.clone())
                 .filter(|message| !message.is_empty());
-            Err(LinqError::Api { status, message })
+            let code = api.and_then(|error| (!error.code.is_empty()).then_some(error.code));
+            Err(LinqError::Api { status, message, code })
         }
     }
 
@@ -168,6 +168,7 @@ pub(super) enum LinqError {
     Api {
         status: StatusCode,
         message: Option<String>,
+        code: Option<String>,
     },
 }
 
@@ -182,15 +183,26 @@ impl From<LinqError> for AuthError {
                 tracing::error!(error = %source, "Linq response could not be decoded");
                 AuthError::LinqProviderUnavailable
             }
-            LinqError::Api { status, message } => match status.as_u16() {
-                400 | 404 => AuthError::LinqRejected(message),
+            LinqError::Api { status, message, code } => match status.as_u16() {
+                400 | 404 | 422 => AuthError::LinqRejected(message),
+                // Conflict: a duplicate (e.g. email/phone already registered).
+                // Linq's raw message names the other customerRef, so we return
+                // a clean message keyed off the machine-readable `code` instead.
+                409 => {
+                    let friendly = match code.as_deref() {
+                        Some("email_already_in_use") => "That email is already registered.",
+                        Some("phone_already_in_use") => "That phone number is already registered.",
+                        _ => "That information is already registered.",
+                    };
+                    AuthError::LinqRejected(Some(friendly.to_owned()))
+                }
                 401 | 403 => {
                     tracing::error!(%status, ?message, "Linq rejected our API key or account");
                     AuthError::LinqProviderUnavailable
                 }
                 429 => AuthError::LinqRateLimited,
                 _ => {
-                    tracing::warn!(%status, ?message, "Linq upstream error");
+                    tracing::warn!(%status, ?message, ?code, "Linq upstream error");
                     AuthError::LinqProviderUnavailable
                 }
             },
@@ -240,6 +252,9 @@ struct KycResponse {
 struct ApiError {
     #[serde(default)]
     message: String,
+    /// Machine-readable error code, e.g. "email_already_in_use".
+    #[serde(default)]
+    code: String,
 }
 
 // --- Our API ---------------------------------------------------------------
