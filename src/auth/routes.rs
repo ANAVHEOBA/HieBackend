@@ -70,6 +70,7 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/offramp/orders/{id}/receipt", get(offramp::receipt))
         .route("/offramp/orders/{id}/send/prepare", post(offramp::prepare_send))
         .route("/offramp/orders/{id}/send", post(offramp::submit_send))
+        .route("/onramp/quote", get(offramp::quote_onramp))
         .route(
             "/onramp/orders",
             post(offramp::create_onramp).get(offramp::list_onramp),

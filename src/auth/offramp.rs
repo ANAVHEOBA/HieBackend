@@ -2174,6 +2174,30 @@ async fn onramp_rate() -> Result<f64, AuthError> {
     Ok(rate)
 }
 
+/// GET /onramp/quote — convert between NGN and USDC at the current *buy*
+/// (onramp) rate. The offramp quote uses the sell rate; the deposit screen
+/// needs this one. Signed-out callers are fine: the rate is public.
+pub(super) async fn quote_onramp(
+    Query(params): Query<QuoteParams>,
+) -> Result<Json<Quote>, AuthError> {
+    let rate = onramp_rate().await?;
+    let (amount_ngn, amount_stablecoin) = match (params.amount_ngn, params.amount_stablecoin) {
+        (Some(_), Some(_)) => return Err(AuthError::OnrampInvalidInput("amount_ambiguous")),
+        (None, None) => return Err(AuthError::OnrampInvalidInput("amount_required")),
+        (Some(ngn), None) if ngn > 0.0 && ngn.is_finite() => (ngn, ngn / rate),
+        (None, Some(stable)) if stable > 0.0 && stable.is_finite() => (stable * rate, stable),
+        _ => return Err(AuthError::OnrampInvalidInput("amount_must_be_positive")),
+    };
+    Ok(Json(Quote {
+        rate,
+        currency: "NGN".to_owned(),
+        coin: "usdc".to_owned(),
+        amount_ngn,
+        amount_stablecoin,
+        rate_age_ms: 0,
+    }))
+}
+
 fn valid_stellar_address(address: &str) -> bool {
     address.len() == 56
         && address.starts_with('G')
@@ -2191,8 +2215,9 @@ pub(super) struct CreateOnrampRequest {
     /// Which asset to receive: "xlm" (native), "stellar" (USDC on Stellar),
     /// or "sui" (USDC on Sui).
     coin: String,
-    /// Destination the crypto is delivered to.
-    wallet_address: String,
+    /// Destination the crypto is delivered to. Omitted = the treasury
+    /// G-account, the same custody model as the CCTP deposit relay.
+    wallet_address: Option<String>,
     /// NGN per XLM — required for "xlm" (we can't price XLM); ignored otherwise.
     rate: Option<f64>,
     idempotency_key: Option<String>,
@@ -2233,7 +2258,16 @@ pub(super) async fn create_onramp(
         return Err(AuthError::OnrampInvalidInput("amount_exceeds_cap"));
     }
 
-    let wallet_address = req.wallet_address.trim();
+    let treasury = state
+        .stellar
+        .as_ref()
+        .and_then(|stellar| stellar.source_account.clone());
+    let wallet_address = match req.wallet_address.as_deref().map(str::trim) {
+        Some(explicit) if !explicit.is_empty() => explicit.to_owned(),
+        _ if is_sui => return Err(AuthError::OnrampInvalidInput("invalid_wallet_address")),
+        _ => treasury.ok_or(AuthError::OnrampInvalidInput("invalid_wallet_address"))?,
+    };
+    let wallet_address = wallet_address.as_str();
     let wallet_ok = if is_sui {
         valid_sui_address(wallet_address)
     } else {
