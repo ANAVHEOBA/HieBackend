@@ -1,6 +1,7 @@
 use sqlx::PgPool;
+use sqlx::types::Json as DbJson;
 use uuid::Uuid;
-use webauthn_rs::prelude::Webauthn;
+use webauthn_rs::prelude::{CredentialID, Passkey, Webauthn};
 
 use super::{
     crud,
@@ -99,5 +100,91 @@ impl AuthService {
         .ok_or(AuthError::RegistrationUnavailable)?;
 
         Ok((RegisteredUser { user_id }, token, passkey))
+    }
+
+    /// Start enrolling an additional passkey for a signed-in user — the
+    /// "use Face ID on this phone" path. Existing credentials ride the
+    /// exclude list so the authenticator creates a new key instead of
+    /// offering the one that lives on another device.
+    pub(super) async fn start_add_passkey(
+        &self,
+        browser_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<RegistrationOptions, AuthError> {
+        let existing: Vec<DbJson<Passkey>> = sqlx::query_scalar(
+            "SELECT credential FROM passkeys WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if existing.is_empty() {
+            // First passkey goes through registration proper (wallet setup).
+            return Err(AuthError::RegistrationUnavailable);
+        }
+        let exclude: Vec<CredentialID> = existing
+            .iter()
+            .map(|DbJson(passkey)| passkey.cred_id().clone())
+            .collect();
+
+        let registration_id = Uuid::new_v4();
+        let (mut options, state) = self
+            .webauthn
+            .start_passkey_registration(user_id, "Hie account", "Hie account", Some(exclude))
+            .map_err(AuthError::ChallengeGeneration)?;
+        // COSE -7 is ES256 — keep every credential wallet-eligible.
+        options
+            .public_key
+            .pub_key_cred_params
+            .retain(|parameter| parameter.alg == -7);
+
+        crud::insert_challenge(&self.pool, registration_id, browser_id, user_id, true, &state)
+            .await?;
+
+        Ok(RegistrationOptions {
+            registration_id,
+            options,
+        })
+    }
+
+    pub(super) async fn finish_add_passkey(
+        &self,
+        browser_id: Uuid,
+        session_hash: &[u8; 32],
+        user_id: Uuid,
+        input: RegistrationFinish,
+    ) -> Result<(), AuthError> {
+        let challenge =
+            crud::find_challenge(&self.pool, input.registration_id, browser_id, Some(session_hash))
+                .await?;
+        if challenge.user_id != Some(user_id) {
+            return Err(AuthError::RegistrationUnavailable);
+        }
+        let state = challenge
+            .registration_state
+            .ok_or(AuthError::RegistrationUnavailable)?
+            .0;
+
+        let Some(passkey) = self
+            .webauthn
+            .finish_passkey_registration(&input.credential, &state)
+            .ok()
+            .filter(crate::stellar::is_wallet_passkey)
+        else {
+            let discarded =
+                crud::discard_challenge(&self.pool, input.registration_id, browser_id).await?;
+            return Err(if discarded {
+                AuthError::CredentialRejected
+            } else {
+                AuthError::RegistrationUnavailable
+            });
+        };
+
+        if crud::insert_added_passkey(&self.pool, input.registration_id, browser_id, user_id, &passkey)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(AuthError::RegistrationUnavailable)
+        }
     }
 }

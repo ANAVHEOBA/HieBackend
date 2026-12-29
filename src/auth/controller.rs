@@ -86,6 +86,53 @@ pub(super) async fn start_registration(
     ))
 }
 
+/// POST /auth/passkeys/add/start — enroll this device for a signed-in user
+/// whose passkey lives elsewhere (OPay's "enable biometrics on this phone").
+pub(super) async fn start_add_passkey(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+) -> Result<(CookieJar, Json<RegistrationOptions>), AuthError> {
+    state.check_origin(&headers)?;
+    let user = state
+        .signed_in_user(&cookies)
+        .await?
+        .ok_or(AuthError::AppSessionRequired)?;
+    let browser_id = state.browser_id(&cookies).unwrap_or_else(Uuid::new_v4);
+    let registration = state
+        .service
+        .start_add_passkey(browser_id, user.user_id)
+        .await?;
+    Ok((
+        cookies.add(state.browser_cookie(browser_id)),
+        Json(registration),
+    ))
+}
+
+pub(super) async fn finish_add_passkey(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Json(input): Json<RegistrationFinish>,
+) -> Result<StatusCode, AuthError> {
+    state.check_origin(&headers)?;
+    let user = state
+        .signed_in_user(&cookies)
+        .await?
+        .ok_or(AuthError::AppSessionRequired)?;
+    let browser_id = state
+        .browser_id(&cookies)
+        .ok_or(AuthError::RegistrationUnavailable)?;
+    let session_hash = state
+        .session_hash(&cookies)
+        .ok_or(AuthError::AppSessionRequired)?;
+    state
+        .service
+        .finish_add_passkey(browser_id, &session_hash, user.user_id, input)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn finish_registration(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,

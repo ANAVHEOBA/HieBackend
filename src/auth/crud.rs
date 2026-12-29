@@ -127,3 +127,35 @@ pub(super) async fn complete_registration(
     .fetch_optional(pool)
     .await
 }
+
+/// Consume an add-device challenge and attach the new passkey to the user.
+/// No user creation and no wallet session here: the account and its smart
+/// wallet already exist — this credential only joins the sign-in and
+/// payment set (the on-chain wallet signer stays the original passkey).
+pub(super) async fn insert_added_passkey(
+    pool: &PgPool,
+    id: Uuid,
+    browser_id: Uuid,
+    user_id: Uuid,
+    passkey: &Passkey,
+) -> Result<bool, sqlx::Error> {
+    let added: Option<Uuid> = sqlx::query_scalar(
+        "WITH consumed AS (
+             DELETE FROM auth_challenges c
+             WHERE c.id = $1 AND c.browser_id = $2 AND c.expires_at > now()
+                 AND c.existing_user AND c.user_id = $3
+             RETURNING c.user_id
+         )
+         INSERT INTO passkeys (credential_id, user_id, credential)
+         SELECT $4, user_id, $5 FROM consumed
+         RETURNING user_id",
+    )
+    .bind(id)
+    .bind(browser_id)
+    .bind(user_id)
+    .bind(passkey.cred_id().as_slice())
+    .bind(Json(passkey))
+    .fetch_optional(pool)
+    .await?;
+    Ok(added.is_some())
+}

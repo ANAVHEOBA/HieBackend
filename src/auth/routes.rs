@@ -37,6 +37,14 @@ pub(super) fn router(state: AuthState) -> Router {
             "/auth/passkeys/register/finish",
             post(controller::finish_registration),
         )
+        .route(
+            "/auth/passkeys/add/start",
+            post(controller::start_add_passkey),
+        )
+        .route(
+            "/auth/passkeys/add/finish",
+            post(controller::finish_add_passkey),
+        )
         .route("/auth/passkeys/login/start", post(passkey_login::start))
         .route("/auth/passkeys/login/finish", post(passkey_login::finish))
         .route(
