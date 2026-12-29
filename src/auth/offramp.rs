@@ -1133,13 +1133,17 @@ pub(super) fn spawn_offramp_reconciler(state: Arc<AuthState>) {
     tokio::spawn(async move {
         tracing::info!("offramp reconciler running");
         loop {
-            reconcile_once(&state.pool, linq).await;
+            reconcile_once(&state.pool, linq, state.stellar.as_ref()).await;
             tokio::time::sleep(RECONCILE_INTERVAL).await;
         }
     });
 }
 
-async fn reconcile_once(pool: &sqlx::PgPool, linq: &linq::Linq) {
+async fn reconcile_once(
+    pool: &sqlx::PgPool,
+    linq: &linq::Linq,
+    stellar: Option<&crate::stellar::Mainnet>,
+) {
     // 0. Prune expired payment authorizations and orphaned onramp reservations
     //    (a reservation whose Linq create never completed).
     let _ = sqlx::query("DELETE FROM offramp_authorizations WHERE expires_at < now()")
@@ -1250,6 +1254,111 @@ async fn reconcile_once(pool: &sqlx::PgPool, linq: &linq::Linq) {
             }
         }
         Err(error) => tracing::warn!(error = %error, "reconcile: loading open onramp orders failed"),
+    }
+
+    // 4. Deliver completed onramp orders: forward the USDC Linq settled to our
+    //    treasury on to each paying user's own smart wallet. Driven only from
+    //    here so the webhook stays fast and there is one serialized forwarder.
+    forward_pending_onramps(pool, stellar).await;
+}
+
+/// Forward completed onramp orders' USDC from the treasury to each user's smart
+/// wallet. Idempotent and crash-conservative: a transfer that may already have
+/// broadcast is never blindly retried.
+async fn forward_pending_onramps(pool: &sqlx::PgPool, stellar: Option<&crate::stellar::Mainnet>) {
+    let Some(stellar) = stellar else {
+        return; // No treasury/signer configured — nothing we can forward.
+    };
+    let rows = match sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT id, destination_wallet, amount_stablecoin
+         FROM onramp_orders
+         WHERE completed_at IS NOT NULL
+           AND destination_wallet IS NOT NULL
+           AND amount_stablecoin IS NOT NULL
+           AND forward_tx_hash IS NULL
+           AND forwarded_at IS NULL
+           AND created_at > now() - interval '7 days'
+         ORDER BY completed_at ASC
+         LIMIT 20",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(error = %error, "reconcile: loading onramp forwards failed");
+            return;
+        }
+    };
+    for (id, destination, amount_str) in rows {
+        forward_one_onramp(pool, stellar, id, &destination, &amount_str).await;
+    }
+}
+
+/// Forward a single completed onramp order. Claims it atomically (so no second
+/// pass or instance double-sends), then moves the USDC on-chain and records the
+/// hash. Failures that never reached the network release the claim for retry;
+/// anything that may have broadcast is left for manual review, never resent.
+async fn forward_one_onramp(
+    pool: &sqlx::PgPool,
+    stellar: &crate::stellar::Mainnet,
+    id: Uuid,
+    destination: &str,
+    amount_str: &str,
+) {
+    let Some(amount) = crate::stellar::usdc_base_units(amount_str) else {
+        tracing::error!(%id, amount = %amount_str, "onramp forward: unparseable amount — skipped");
+        return;
+    };
+
+    // Claim: set forwarded_at so neither a later pass nor another instance can
+    // attempt the same transfer. Exactly one claimant gets rows_affected == 1.
+    match sqlx::query(
+        "UPDATE onramp_orders SET forwarded_at = now()
+         WHERE id = $1 AND completed_at IS NOT NULL
+           AND forward_tx_hash IS NULL AND forwarded_at IS NULL",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => return, // Already claimed, forwarded, or no longer eligible.
+        Err(error) => {
+            tracing::warn!(error = %error, %id, "onramp forward: claim failed");
+            return;
+        }
+    }
+
+    match stellar.treasury_transfer(destination, amount).await {
+        Ok(hash) => {
+            let _ = sqlx::query("UPDATE onramp_orders SET forward_tx_hash = $2 WHERE id = $1")
+                .bind(id)
+                .bind(&hash)
+                .execute(pool)
+                .await;
+            tracing::info!(%id, tx = %hash, %destination, "onramp forward delivered");
+        }
+        Err(error) if error.is_pre_submission() => {
+            // Nothing was broadcast — release the claim so a later pass retries
+            // (e.g. treasury not yet funded by Linq, or a transient signer gap).
+            let _ = sqlx::query(
+                "UPDATE onramp_orders SET forwarded_at = NULL
+                 WHERE id = $1 AND forward_tx_hash IS NULL",
+            )
+            .bind(id)
+            .execute(pool)
+            .await;
+            tracing::warn!(%id, error = ?error, "onramp forward failed pre-submission — will retry");
+        }
+        Err(error) => {
+            // May already have broadcast; a blind retry risks a double-send.
+            // Leave it claimed (forwarded_at set, no hash) for manual review.
+            tracing::error!(
+                %id, error = ?error, %destination, amount = %amount_str,
+                "onramp forward uncertain (possibly submitted) — left for manual review, NOT retried"
+            );
+        }
     }
 }
 
@@ -2335,6 +2444,20 @@ pub(super) async fn create_onramp(
         return Err(AuthError::OnrampInvalidInput("invalid_wallet_address"));
     }
 
+    // Linq settles USDC to our treasury G-account (it can't pay a C-contract
+    // smart wallet). For a treasury-settled Stellar order, record the paying
+    // user's own smart wallet so the reconciler forwards the USDC to them. We
+    // look it up now and refuse the deposit if they have none — never take
+    // money we can't deliver. An explicit address or a non-Stellar chain
+    // settles directly, so no forward is recorded.
+    let destination_wallet: Option<String> = if chain == "stellar"
+        && req.wallet_address.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        Some(wallet_contract(&state.pool, user.user_id).await?)
+    } else {
+        None
+    };
+
     // Rate: USDC uses the live onramp rate (NGN/USD); XLM must be priced by the
     // caller (NGN/XLM) since we have no XLM oracle.
     let rate = if is_usdc {
@@ -2382,8 +2505,8 @@ pub(super) async fn create_onramp(
     // concurrent retry can't double-create (the onramp API has no idempotency).
     let row_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO onramp_orders
-             (id, user_id, idempotency_key, chain, coin, wallet_address, amount_stablecoin, amount_ngn, rate, currency, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'NGN', 'initiated')
+             (id, user_id, idempotency_key, chain, coin, wallet_address, amount_stablecoin, amount_ngn, rate, destination_wallet, currency, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'NGN', 'initiated')
          ON CONFLICT (user_id, idempotency_key) DO NOTHING
          RETURNING id",
     )
@@ -2396,6 +2519,7 @@ pub(super) async fn create_onramp(
     .bind(requested_stablecoin.to_string())
     .bind(amount_ngn.map(|v| v.to_string()))
     .bind(rate.to_string())
+    .bind(destination_wallet.as_deref())
     .fetch_optional(&state.pool)
     .await?;
 

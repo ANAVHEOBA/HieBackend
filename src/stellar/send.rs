@@ -19,8 +19,8 @@ use stellar_xdr::{
     HashIdPreimageContractId, HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp,
     Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ReadXdr,
     ScAddress, ScSymbol, ScVal, SequenceNumber, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-    SorobanCredentials, SorobanTransactionData, TimeBounds, TimePoint, Transaction,
-    TransactionEnvelope, TransactionExt, TransactionV1Envelope, WriteXdr,
+    SorobanAuthorizedInvocation, SorobanCredentials, SorobanTransactionData, TimeBounds, TimePoint,
+    Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, WriteXdr,
 };
 use time::OffsetDateTime;
 
@@ -57,6 +57,19 @@ pub(crate) enum TransferError {
     Rejected,
     /// Submitted but did not land SUCCESS.
     NotConfirmed,
+}
+
+impl TransferError {
+    /// True when the transfer definitely did NOT reach the network, so a caller
+    /// may safely retry it. `NetworkUnavailable`/`NotConfirmed` are deliberately
+    /// excluded: the transaction may already have been broadcast, and a blind
+    /// retry would risk a double-send. Those are left for manual review.
+    pub(crate) fn is_pre_submission(&self) -> bool {
+        matches!(
+            self,
+            Self::SigningUnavailable | Self::InvalidInput | Self::AuthMismatch | Self::Rejected
+        )
+    }
 }
 
 impl TransferError {
@@ -311,6 +324,130 @@ impl Mainnet {
                 .map_err(rpc_error)?;
             if submitted.status != "SUCCESS" {
                 tracing::warn!(status = %submitted.status, "offramp transfer did not land");
+                return Err(TransferError::NotConfirmed);
+            }
+            Ok(hash.to_string())
+        })
+        .await
+        .map_err(|_| TransferError::NetworkUnavailable)?
+    }
+
+    /// Forward USDC from the treasury (our classic source account) to a user's
+    /// smart-wallet contract — the onramp settlement leg, since Linq pays out to
+    /// the treasury G-account, not the user's C-contract. The treasury is the
+    /// transfer `from`, authorized by the transaction signature itself
+    /// (SourceAccount credentials, no passkey entry). Returns the tx hash.
+    pub(crate) async fn treasury_transfer(
+        &self,
+        destination: &str,
+        amount: i128,
+    ) -> Result<String, TransferError> {
+        let fee_payer = self
+            .fee_payer
+            .as_ref()
+            .ok_or(TransferError::SigningUnavailable)?;
+        let source = self
+            .source_account
+            .as_deref()
+            .ok_or(TransferError::SigningUnavailable)?;
+        let source_id: AccountId = source.parse().map_err(|_| TransferError::SigningUnavailable)?;
+        let PublicKey::PublicKeyTypeEd25519(source_key) = source_id.0.clone();
+
+        if amount <= 0 {
+            return Err(TransferError::InvalidInput);
+        }
+        let usdc = usdc_contract()?;
+        let from = ScAddress::Account(source_id);
+        let to = parse_address(destination)?;
+        // The forward target is always a user's smart-wallet contract.
+        if !matches!(to, ScAddress::Contract(_)) {
+            return Err(TransferError::InvalidInput);
+        }
+        let args = transfer_args(&from, &to, amount);
+
+        let function = HostFunction::InvokeContract(InvokeContractArgs {
+            contract_address: usdc.clone(),
+            function_name: transfer_symbol(),
+            args: args.to_vec().try_into().expect("three arguments"),
+        });
+        // The treasury (transaction source) authorizes its own transfer.
+        let auth_entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::SourceAccount,
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: usdc,
+                    function_name: transfer_symbol(),
+                    args: args.to_vec().try_into().expect("three arguments"),
+                }),
+                sub_invocations: Default::default(),
+            },
+        };
+        let auth = vec![auth_entry]
+            .try_into()
+            .map_err(|_| TransferError::InvalidInput)?;
+        let operation = Operation {
+            source_account: None,
+            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                host_function: function,
+                auth,
+            }),
+        };
+
+        tokio::time::timeout(RPC_TIMEOUT + SUBMISSION_TIMEOUT, async {
+            let account = self.rpc.get_account(source).await.map_err(rpc_error)?;
+            let sequence = account
+                .seq_num
+                .0
+                .checked_add(1)
+                .ok_or(TransferError::NetworkUnavailable)?;
+            let expires_at = OffsetDateTime::now_utc().unix_timestamp() + TX_TTL_SECONDS;
+            let mut tx = Transaction {
+                source_account: MuxedAccount::Ed25519(source_key.clone()),
+                seq_num: SequenceNumber(sequence),
+                fee: BASE_FEE,
+                cond: Preconditions::Time(TimeBounds {
+                    min_time: TimePoint(0),
+                    max_time: TimePoint(expires_at as u64),
+                }),
+                memo: Memo::None,
+                operations: vec![operation.clone()].try_into().expect("one operation"),
+                ext: TransactionExt::V0,
+            };
+
+            // No passkey signature to enforce — record-mode simulation computes
+            // the footprint and resource fee for the source-authorized call.
+            let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: tx.clone(),
+                signatures: Default::default(),
+            });
+            let sim = self
+                .rpc
+                .simulate_transaction_envelope(&envelope, None)
+                .await
+                .map_err(rpc_error)?;
+            if sim.error.is_some() || sim.restore_preamble.is_some() {
+                tracing::warn!(error = ?sim.error, "treasury transfer simulation rejected");
+                return Err(TransferError::Rejected);
+            }
+            let soroban_data = SorobanTransactionData::from_xdr_base64(
+                &sim.transaction_data,
+                Limits::depth(XDR_DEPTH),
+            )
+            .map_err(|_| TransferError::Rejected)?;
+            tx.ext = TransactionExt::V1(soroban_data);
+            tx.fee = u32::try_from(sim.min_resource_fee)
+                .ok()
+                .and_then(|fee| fee.checked_add(BASE_FEE))
+                .ok_or(TransferError::Rejected)?;
+
+            let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
+            let submitted = self
+                .rpc
+                .send_transaction_polling(&signed)
+                .await
+                .map_err(rpc_error)?;
+            if submitted.status != "SUCCESS" {
+                tracing::warn!(status = %submitted.status, "treasury transfer did not land");
                 return Err(TransferError::NotConfirmed);
             }
             Ok(hash.to_string())
