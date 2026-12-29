@@ -65,6 +65,7 @@ pub(super) fn router(state: AuthState) -> Router {
             post(wallet_access::finish),
         )
         .route("/auth/pin", get(pin::status).post(pin::set))
+        .route("/auth/pin/verify", post(pin::verify))
         .route("/auth/username", post(username::claim))
         .route("/users/{username}", get(username::lookup))
         .route("/kyc", get(linq::status))

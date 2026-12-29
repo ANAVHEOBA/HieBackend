@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use argon2::Argon2;
 use password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{Json, extract::State, http::{HeaderMap, StatusCode}};
 use axum_extra::extract::cookie::CookieJar;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -191,4 +191,27 @@ pub(super) async fn set(
         set: true,
         locked: false,
     }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct VerifyPinRequest {
+    pin: String,
+}
+
+/// POST /auth/pin/verify — the lock screen's "Welcome back" check: prove
+/// the person holding this signed-in session knows the PIN. Same attempt
+/// counter and lockout as payment.
+pub(super) async fn verify(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Json(req): Json<VerifyPinRequest>,
+) -> Result<StatusCode, AuthError> {
+    state.check_origin(&headers)?;
+    let user = state
+        .signed_in_user(&cookies)
+        .await?
+        .ok_or(AuthError::AppSessionRequired)?;
+    verify_payment_pin(&state.pool, user.user_id, &req.pin).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
