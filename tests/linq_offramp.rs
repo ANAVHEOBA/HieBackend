@@ -61,8 +61,12 @@ async fn stub_kyc(headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Va
     })))
 }
 
-async fn stub_offramp(headers: HeaderMap, Json(_body): Json<Value>) -> Result<Json<Value>, StatusCode> {
+async fn stub_offramp(headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
     require_key(&headers)?;
+    // The real API refuses an order with a blank bank name.
+    if body["bankName"].as_str().unwrap_or("").is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     Ok(Json(json!({
         "id": format!("linq_{}", Uuid::new_v4()),
         "walletAddress": "0xDEP0517ADDRE55",
@@ -91,7 +95,7 @@ async fn stub_verifybank(headers: HeaderMap, Json(body): Json<Value>) -> Result<
     require_key(&headers)?;
     Ok(Json(json!({
         "accountName": "Jane Doe",
-        "bankName": "United Bank for Africa",
+        "bankName": (body["bankCode"] == "033").then_some("United Bank for Africa"),
         "accountNumber": body["accountNumber"],
         "bankCode": body["bankCode"],
     })))
@@ -599,6 +603,35 @@ async fn kyc_gates_offramp_and_webhooks_drive_status(pool: PgPool) {
     let by_beneficiary = json_body(by_beneficiary).await;
     assert_eq!(by_beneficiary["state"], "initiated");
     assert_eq!(by_beneficiary["account_name"], "Jane Doe");
+
+    // The real name enquiry often leaves the bank's name out: it comes from the
+    // bank list, for new accounts and for ones saved without it.
+    let unnamed = json_body(
+        post_json(
+            &app,
+            "/offramp/beneficiaries",
+            &cookie,
+            json!({"bank_code": "058", "account_number": "1234567890"}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(unnamed["bank_name"], "Guaranty Trust Bank");
+    sqlx::query("UPDATE beneficiaries SET bank_name = '' WHERE bank_code = '058'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let list = json_body(get_path(&app, "/offramp/beneficiaries", &cookie).await).await;
+    assert!(list.as_array().unwrap().iter().all(|b| b["bank_name"] != ""));
+    let paid = pay(
+        &app,
+        &cookie,
+        &mut authenticator,
+        json!({"amount_ngn": 3000.00, "beneficiary_id": unnamed["id"]}),
+    )
+    .await;
+    assert_eq!(paid.status(), StatusCode::OK);
+    assert_eq!(json_body(paid).await["bank_name"], "Guaranty Trust Bank");
 
     // An unknown beneficiary id is a 404 at authorize, not a 500.
     let missing = post_json(

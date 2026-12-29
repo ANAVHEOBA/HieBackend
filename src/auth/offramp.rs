@@ -238,11 +238,18 @@ async fn resolve_destination(
         .fetch_optional(pool)
         .await?;
         let dest = dest.ok_or(AuthError::BeneficiaryNotFound)?;
+        // Accounts saved before names came from the bank list have none.
+        let bank_name = match dest.bank_name.trim() {
+            "" => bank_name_for(&dest.bank_code)
+                .await
+                .ok_or(AuthError::OfframpInvalidInput("bank_name_unresolved"))?,
+            name => name.to_owned(),
+        };
         return Ok(ResolvedDestination {
             bank_code: dest.bank_code,
             account_number: dest.account_number,
             account_name: dest.account_name,
-            bank_name: dest.bank_name,
+            bank_name,
             beneficiary_id: Some(beneficiary_id),
             save: false,
         });
@@ -1657,7 +1664,7 @@ async fn resolve_bank_account(
     }
 
     let linq = linq::client().ok_or(AuthError::LinqUnavailable)?;
-    let resolved: BankAccount = linq
+    let mut resolved: BankAccount = linq
         .post(
             "/b2b/verifybank",
             &VerifyBankLinqRequest {
@@ -1666,6 +1673,15 @@ async fn resolve_bank_account(
             },
         )
         .await?;
+
+    // Linq confirms the holder's name but not always the bank's, and then
+    // refuses an order without one. The bank list has it.
+    if resolved.bank_name.as_deref().unwrap_or("").trim().is_empty() {
+        resolved.bank_name = bank_name_for(bank_code).await;
+        if resolved.bank_name.is_none() {
+            return Ok(resolved); // don't cache the gap
+        }
+    }
 
     // Cache the result (bounded so a flood of distinct lookups can't grow it
     // without limit).
@@ -1725,15 +1741,42 @@ pub(super) fn spawn_banks_loader() {
 /// bank picker. Unauthenticated, served as the cached JSON bytes verbatim: a
 /// refcounted clone and a write to the socket. True microseconds on the server.
 pub(super) async fn banks() -> Result<Response, AuthError> {
-    if let Some(bytes) = banks_cache().read().unwrap().clone() {
-        return Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response());
-    }
-    // Cold: load once inline, then serve.
-    let bytes = fetch_banks()
-        .await
-        .ok_or(AuthError::LinqProviderUnavailable)?;
-    *banks_cache().write().unwrap() = Some(bytes.clone());
+    let bytes = bank_list().await.ok_or(AuthError::LinqProviderUnavailable)?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+async fn bank_list() -> Option<Bytes> {
+    if let Some(bytes) = banks_cache().read().unwrap().clone() {
+        return Some(bytes);
+    }
+    // Cold: load once inline.
+    let bytes = fetch_banks().await?;
+    *banks_cache().write().unwrap() = Some(bytes.clone());
+    Some(bytes)
+}
+
+/// A bank's name from the list the user picked it from.
+async fn bank_name_for(bank_code: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Bank {
+        name: String,
+        #[serde(alias = "code")]
+        bank_code: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List {
+        Wrapped { data: Vec<Bank> },
+        Bare(Vec<Bank>),
+    }
+    let list = serde_json::from_slice(&bank_list().await?)
+        .inspect_err(|error| tracing::warn!(%error, "bank list could not be read"))
+        .ok()?;
+    let (List::Wrapped { data: banks } | List::Bare(banks)) = list;
+    banks
+        .into_iter()
+        .find(|bank| bank.bank_code == bank_code && !bank.name.trim().is_empty())
+        .map(|bank| bank.name)
 }
 
 // --- Saved beneficiaries (OPay's "known" cash-out destinations) ------------
@@ -1852,7 +1895,7 @@ pub(super) async fn list_beneficiaries(
         .signed_in_user(&cookies)
         .await?
         .ok_or(AuthError::AppSessionRequired)?;
-    let rows: Vec<BeneficiaryView> = sqlx::query_as(
+    let mut rows: Vec<BeneficiaryView> = sqlx::query_as(
         "SELECT id, bank_code, account_number, account_name, bank_name, label,
                 EXTRACT(EPOCH FROM created_at)::bigint AS created_at_unix,
                 EXTRACT(EPOCH FROM last_used_at)::bigint AS last_used_at_unix
@@ -1862,6 +1905,11 @@ pub(super) async fn list_beneficiaries(
     .bind(user.user_id)
     .fetch_all(&state.pool)
     .await?;
+    for row in rows.iter_mut().filter(|row| row.bank_name.trim().is_empty()) {
+        if let Some(name) = bank_name_for(&row.bank_code).await {
+            row.bank_name = name;
+        }
+    }
     Ok(Json(rows))
 }
 
@@ -2209,6 +2257,14 @@ pub(super) async fn submit_send(
         .ok_or(AuthError::OfframpOrderNotFound)?;
     if order.deposit_state != DepositState::Unsent {
         return Ok(Json(order)); // already sent, or on its way
+    }
+    // Linq calls an unpaid order "processing", so its status never says the
+    // deposit window has closed. Don't pay into an order it may have dropped.
+    if order
+        .expires_at_unix
+        .is_some_and(|at| at <= time::OffsetDateTime::now_utc().unix_timestamp())
+    {
+        return Err(AuthError::OfframpNotSendable);
     }
     let (wallet, amount) = check_sendable(&state, user_id, &order).await?;
     let auth_xdr: String = sqlx::query_scalar::<_, Option<String>>(
