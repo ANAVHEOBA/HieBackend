@@ -12,7 +12,11 @@ use uuid::Uuid;
 
 use super::{controller::AuthState, error::AuthError};
 
-const SESSION_TTL_SECONDS: i32 = 86_400;
+/// A device stays signed in while it is in use; the app's lock screen asks
+/// for the passkey or PIN on every visit, and payments ask for it again.
+const SESSION_TTL_SECONDS: i32 = 30 * 86_400;
+/// Renewing at most daily keeps `/auth/me` from writing on every call.
+const SESSION_RENEW_AFTER_SECONDS: i32 = 86_400;
 
 pub(super) fn token_hash(token: Uuid) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
@@ -113,6 +117,34 @@ impl AuthState {
             .add(session))
     }
 
+    /// Pushes the session's expiry out again if it is more than a day old.
+    async fn renew_session(&self, cookies: CookieJar) -> Result<CookieJar, AuthError> {
+        let name = self.session_cookie_name();
+        let Some(token) = cookies
+            .get(name)
+            .and_then(|cookie| Uuid::parse_str(cookie.value()).ok())
+        else {
+            return Ok(cookies);
+        };
+        let renewed = sqlx::query(
+            "UPDATE auth_sessions SET expires_at = now() + $2::integer * INTERVAL '1 second'
+             WHERE token_hash = $1 AND expires_at > now()
+               AND expires_at < now() + ($2::integer - $3::integer) * INTERVAL '1 second'",
+        )
+        .bind(token_hash(token).as_slice())
+        .bind(SESSION_TTL_SECONDS)
+        .bind(SESSION_RENEW_AFTER_SECONDS)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if renewed == 0 {
+            return Ok(cookies);
+        }
+        let mut session = self.cookie(name, token, SESSION_TTL_SECONDS);
+        session.set_same_site(SameSite::Lax);
+        Ok(cookies.add(session))
+    }
+
     pub(super) fn session_hash(&self, cookies: &CookieJar) -> Option<[u8; 32]> {
         cookie_hash(cookies, self.session_cookie_name())
     }
@@ -170,12 +202,12 @@ pub(super) struct SignedInUser {
 pub(super) async fn me(
     State(state): State<Arc<AuthState>>,
     cookies: CookieJar,
-) -> Result<Json<SignedInUser>, AuthError> {
+) -> Result<(CookieJar, Json<SignedInUser>), AuthError> {
     let user = state
         .signed_in_user(&cookies)
         .await?
         .ok_or(AuthError::AppSessionRequired)?;
-    Ok(Json(user))
+    Ok((state.renew_session(cookies).await?, Json(user)))
 }
 
 pub(super) async fn sign_out(

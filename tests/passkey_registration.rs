@@ -531,6 +531,57 @@ async fn passkey_login_establishes_a_real_app_session_from_a_fresh_browser(pool:
 }
 
 #[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn a_session_in_use_is_renewed_and_an_expired_one_is_not(pool: PgPool) {
+    let app = hie_backend::app(pool.clone(), "hie.example", &Url::parse(ORIGIN).unwrap()).unwrap();
+    let user_id = Uuid::new_v4();
+    let token = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id) VALUES ($1)")
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_sessions (token_hash, user_id, expires_at)
+         VALUES (sha256($1), $2, now() + INTERVAL '1 hour')",
+    )
+    .bind(token.as_bytes().as_slice())
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let session = format!("__Host-hie-session={token}");
+    let me = || {
+        app.clone().oneshot(
+            Request::get("/auth/me")
+                .header(header::COOKIE, &session)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    let first = me().await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(response_cookie(&first, "__Host-hie-session="), session);
+    let renewed: bool = sqlx::query_scalar(
+        "SELECT expires_at > now() + INTERVAL '29 days' FROM auth_sessions",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(renewed);
+
+    let second = me().await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    assert!(second.headers().get(header::SET_COOKIE).is_none());
+
+    sqlx::query("UPDATE auth_sessions SET expires_at = now() - INTERVAL '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(me().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
 async fn passkey_login_rejects_an_unknown_email_and_a_replayed_assertion(pool: PgPool) {
     let app = hie_backend::app(pool.clone(), "hie.example", &Url::parse(ORIGIN).unwrap()).unwrap();
     let mut authenticator = SoftPasskey::new(true);
