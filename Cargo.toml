@@ -34,7 +34,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "proces
 tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
-webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation"] }
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 
 [dev-dependencies]
 rpassword = "7"

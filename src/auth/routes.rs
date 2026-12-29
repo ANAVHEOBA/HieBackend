@@ -40,6 +40,14 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/auth/passkeys/login/start", post(passkey_login::start))
         .route("/auth/passkeys/login/finish", post(passkey_login::finish))
         .route(
+            "/auth/passkeys/login/start-discoverable",
+            post(passkey_login::start_discoverable),
+        )
+        .route(
+            "/auth/passkeys/login/finish-discoverable",
+            post(passkey_login::finish_discoverable),
+        )
+        .route(
             "/auth/passkeys/wallet-access/start",
             post(wallet_access::start),
         )
