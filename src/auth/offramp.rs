@@ -1988,16 +1988,42 @@ pub(super) async fn submit_send(
 // reserve the row first and only the reservation owner calls Linq.
 // ===========================================================================
 
+// Linq's onramp fee, modelled from observed live orders. Linq's onramp is
+// stablecoin-denominated: you request `amountStableCoin` and it bills
+// `amountNgn ≈ (stablecoin*(1+PCT) + FIXED_USDC) * rate`. (`amountNGN` is
+// offramp-only — the onramp silently ignores it and errors "amount must be
+// greater than 0".) The fee is dominated by the fixed USDC component, so it is
+// brutal on tiny deposits (~8% of ₦1,000) and ~1% on large ones. We use this to
+// back-solve the stablecoin to request from a target naira figure, so the user
+// pays ~exactly what they type. These are estimates: every order stores Linq's
+// ACTUAL amountNgn, so a fee drift only shifts the paid figure by a naira or two
+// until these constants are retuned.
+const ONRAMP_FEE_FIXED_USDC: f64 = 0.054;
+const ONRAMP_FEE_PCT: f64 = 0.01;
+
+/// The USDC amount to request so Linq's naira bill lands on ~`target_ngn`.
+/// Inverts `amountNgn = (stablecoin*(1+PCT) + FIXED_USDC) * rate`, rounded to
+/// 6dp. Returns 0 (the caller rejects it) when the target is below the fixed
+/// fee, which would otherwise ask Linq for a non-positive amount.
+fn stablecoin_for_target_ngn(target_ngn: f64, rate: f64) -> f64 {
+    let stablecoin = (target_ngn / rate - ONRAMP_FEE_FIXED_USDC) / (1.0 + ONRAMP_FEE_PCT);
+    if !(stablecoin > 0.0 && stablecoin.is_finite()) {
+        return 0.0;
+    }
+    (stablecoin * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// The naira Linq will bill for a given `stablecoin` request (fee included).
+/// The forward of `stablecoin_for_target_ngn`, used to quote stablecoin-first.
+fn ngn_billed_for_stablecoin(stablecoin: f64, rate: f64) -> f64 {
+    (stablecoin * (1.0 + ONRAMP_FEE_PCT) + ONRAMP_FEE_FIXED_USDC) * rate
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LinqOnrampRequest<'a> {
     customer_ref: &'a str,
-    // Linq spells the NGN field "amountNGN" (not camelCase "amountNgn"). Send
-    // exactly one of the two; `skip_serializing_if` omits the unused one.
-    #[serde(rename = "amountNGN", skip_serializing_if = "Option::is_none")]
-    amount_ngn: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    amount_stable_coin: Option<f64>,
+    amount_stable_coin: f64,
     currency: &'a str,
     wallet_address: &'a str,
     rate: f64,
@@ -2186,11 +2212,23 @@ pub(super) async fn quote_onramp(
     Query(params): Query<QuoteParams>,
 ) -> Result<Json<Quote>, AuthError> {
     let rate = onramp_rate().await?;
+    // Fee-aware, and consistent with create_onramp: given a naira figure we show
+    // the USDC actually delivered after Linq's fee (back-solved); given a USDC
+    // figure we show the fee-inclusive naira Linq will bill. So the deposit
+    // screen never promises more USDC than lands, nor a smaller naira total.
     let (amount_ngn, amount_stablecoin) = match (params.amount_ngn, params.amount_stablecoin) {
         (Some(_), Some(_)) => return Err(AuthError::OnrampInvalidInput("amount_ambiguous")),
         (None, None) => return Err(AuthError::OnrampInvalidInput("amount_required")),
-        (Some(ngn), None) if ngn > 0.0 && ngn.is_finite() => (ngn, ngn / rate),
-        (None, Some(stable)) if stable > 0.0 && stable.is_finite() => (stable * rate, stable),
+        (Some(ngn), None) if ngn > 0.0 && ngn.is_finite() => {
+            let net = stablecoin_for_target_ngn(ngn, rate);
+            if !(net > 0.0) {
+                return Err(AuthError::OnrampInvalidInput("amount_too_small"));
+            }
+            (ngn, net)
+        }
+        (None, Some(stable)) if stable > 0.0 && stable.is_finite() => {
+            (ngn_billed_for_stablecoin(stable, rate), stable)
+        }
         _ => return Err(AuthError::OnrampInvalidInput("amount_must_be_positive")),
     };
     Ok(Json(Quote {
@@ -2301,17 +2339,29 @@ pub(super) async fn create_onramp(
             .ok_or(AuthError::OnrampInvalidInput("rate_required_for_xlm"))?
     };
 
-    // USDC (Stellar + Sui) is capped at $1000/order per Linq. In NGN mode the
-    // USD size is the naira amount divided by the rate.
-    if is_usdc {
-        let usd = match (amount_stablecoin, amount_ngn) {
-            (Some(stable), _) => stable,
-            (_, Some(ngn)) => ngn / rate,
-            _ => 0.0,
-        };
-        if usd > 1000.0 {
-            return Err(AuthError::OnrampInvalidInput("amount_exceeds_cap"));
+    // Onramp is stablecoin-denominated at Linq. When the caller gives a naira
+    // target (the deposit screen's "type ₦X, pay ₦X"), back-solve the USDC to
+    // request so Linq's bill lands on that figure — the fee comes out of the
+    // USDC delivered, not added on top. XLM has no NGN oracle here, so a naira
+    // target is USDC-only.
+    let requested_stablecoin = match (amount_stablecoin, amount_ngn) {
+        (Some(stable), _) => stable,
+        (_, Some(ngn)) => {
+            if !is_usdc {
+                return Err(AuthError::OnrampInvalidInput("amount_ngn_usdc_only"));
+            }
+            let stable = stablecoin_for_target_ngn(ngn, rate);
+            if !(stable > 0.0) {
+                return Err(AuthError::OnrampInvalidInput("amount_too_small"));
+            }
+            stable
         }
+        (None, None) => unreachable!("amount validated above"),
+    };
+
+    // USDC (Stellar + Sui) is capped at $1000/order per Linq.
+    if is_usdc && requested_stablecoin > 1000.0 {
+        return Err(AuthError::OnrampInvalidInput("amount_exceeds_cap"));
     }
 
     let idempotency_key = req
@@ -2337,7 +2387,7 @@ pub(super) async fn create_onramp(
     .bind(chain)
     .bind(display_coin)
     .bind(wallet_address)
-    .bind(amount_stablecoin.map(|v| v.to_string()))
+    .bind(requested_stablecoin.to_string())
     .bind(amount_ngn.map(|v| v.to_string()))
     .bind(rate.to_string())
     .fetch_optional(&state.pool)
@@ -2363,8 +2413,7 @@ pub(super) async fn create_onramp(
             "/b2b/onramp",
             &LinqOnrampRequest {
                 customer_ref: &customer_ref,
-                amount_ngn,
-                amount_stable_coin: amount_stablecoin,
+                amount_stable_coin: requested_stablecoin,
                 currency: "NGN",
                 wallet_address,
                 rate,
@@ -2393,6 +2442,28 @@ pub(super) async fn create_onramp(
             .await;
         return Err(AuthError::LinqProviderUnavailable);
     };
+
+    // Fee-model drift monitor: compare what we aimed to bill (the naira target,
+    // when the caller gave one) against what Linq actually billed. A persistent
+    // gap here means ONRAMP_FEE_FIXED_USDC / ONRAMP_FEE_PCT need retuning.
+    if let (Some(target), Some(actual)) = (
+        amount_ngn,
+        response.amount_ngn.as_ref().and_then(|n| n.as_f64()),
+    ) {
+        let drift = actual - target;
+        if drift.abs() > 5.0 {
+            tracing::warn!(
+                target_ngn = target,
+                actual_ngn = actual,
+                drift_ngn = drift,
+                requested_stablecoin,
+                rate,
+                "onramp back-solve drift — retune ONRAMP_FEE_* constants"
+            );
+        } else {
+            tracing::debug!(target_ngn = target, actual_ngn = actual, drift_ngn = drift, "onramp back-solve");
+        }
+    }
 
     // Fill the reservation with Linq's deposit instructions, and RETURN the
     // finished row in the same round trip (no follow-up SELECT).
