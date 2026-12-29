@@ -89,6 +89,7 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/webhooks/linq", post(offramp::webhook))
         .route("/wallet/addresses", get(deposits::addresses))
         .route("/wallet/deposits", get(deposits::list))
+        .route("/wallet/balance", get(wallet::balance))
         .route("/wallet/stellar", get(wallet::status))
         .route("/wallet/stellar/prepare", post(wallet::prepare))
         .route("/wallet/stellar/confirm", post(wallet::confirm))

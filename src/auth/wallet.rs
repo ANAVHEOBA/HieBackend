@@ -23,6 +23,62 @@ pub(super) struct WalletStatus {
     wallet: Option<VerifiedWallet>,
 }
 
+#[derive(Serialize)]
+pub(super) struct WalletBalance {
+    /// USDC as a decimal string, e.g. "0.5966331"; "0" with no wallet yet.
+    usdc: String,
+    contract: Option<String>,
+}
+
+/// GET /wallet/balance — the signed-in user's smart-wallet USDC balance, read
+/// live from the Stellar ledger. No wallet yet (deploy still in flight) is a
+/// plain zero, not an error, so the home screen can always render.
+pub(super) async fn balance(
+    State(state): State<Arc<AuthState>>,
+    cookies: CookieJar,
+) -> Result<Json<WalletBalance>, AuthError> {
+    let user = state
+        .signed_in_user(&cookies)
+        .await?
+        .ok_or(AuthError::AppSessionRequired)?;
+    let contract: Option<String> = sqlx::query_scalar(
+        "SELECT contract_address FROM stellar_wallets WHERE user_id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(contract) = contract else {
+        return Ok(Json(WalletBalance {
+            usdc: "0".to_owned(),
+            contract: None,
+        }));
+    };
+    let stellar = state
+        .stellar
+        .as_ref()
+        .ok_or(AuthError::Wallet(WalletError::NetworkUnavailable))?;
+    let units = stellar
+        .usdc_balance_of(&contract)
+        .await
+        .map_err(|_| AuthError::Wallet(WalletError::NetworkUnavailable))?;
+    Ok(Json(WalletBalance {
+        usdc: format_usdc(units),
+        contract: Some(contract),
+    }))
+}
+
+/// 7-decimal base units -> decimal string, trailing zeros trimmed.
+fn format_usdc(units: i128) -> String {
+    let whole = units / 10_000_000;
+    let frac = (units % 10_000_000).unsigned_abs();
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        let digits = format!("{frac:07}");
+        format!("{whole}.{}", digits.trim_end_matches('0'))
+    }
+}
+
 pub(super) async fn status(
     State(state): State<Arc<AuthState>>,
     cookies: CookieJar,

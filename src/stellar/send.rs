@@ -15,8 +15,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use stellar_rpc_client::{AuthMode, Error as RpcError};
 use stellar_xdr::{
-    AccountId, AlphaNum4, Asset, AssetCode4, ContractId, ContractIdPreimage, Hash, HashIdPreimage,
-    HashIdPreimageContractId, HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp,
+    AccountId, AlphaNum4, Asset, AssetCode4, ContractDataDurability, ContractId,
+    ContractIdPreimage, Hash, HashIdPreimage, HashIdPreimageContractId, HostFunction, Int128Parts,
+    InvokeContractArgs, InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyContractData,
     Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ReadXdr,
     ScAddress, ScSymbol, ScVal, SequenceNumber, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
     SorobanAuthorizedInvocation, SorobanCredentials, SorobanTransactionData, TimeBounds, TimePoint,
@@ -455,6 +456,60 @@ impl Mainnet {
         .await
         .map_err(|_| TransferError::NetworkUnavailable)?
     }
+
+    /// USDC balance of a smart wallet (C… address) in 7-decimal base units,
+    /// read straight from the SAC's `Balance` ledger entry — no transaction,
+    /// no simulation. A missing entry means the wallet has never held USDC:
+    /// zero. (Classic G accounts keep USDC in trustlines, not contract data,
+    /// so this reader is contract-holders only.)
+    pub(crate) async fn usdc_balance_of(&self, holder: &str) -> Result<i128, TransferError> {
+        let wallet = parse_address(holder)?;
+        if !matches!(wallet, ScAddress::Contract(_)) {
+            return Err(TransferError::InvalidInput);
+        }
+        let key = LedgerKey::ContractData(LedgerKeyContractData {
+            contract: usdc_contract()?,
+            key: ScVal::Vec(Some(
+                vec![
+                    ScVal::Symbol(ScSymbol(
+                        "Balance".try_into().map_err(|_| TransferError::InvalidInput)?,
+                    )),
+                    ScVal::Address(wallet),
+                ]
+                .try_into()
+                .map_err(|_| TransferError::InvalidInput)?,
+            )),
+            durability: ContractDataDurability::Persistent,
+        });
+        let ledger = tokio::time::timeout(RPC_TIMEOUT, async {
+            self.rpc
+                .get_full_ledger_entries(std::slice::from_ref(&key))
+                .await
+        })
+        .await
+        .map_err(|_| TransferError::NetworkUnavailable)?
+        .map_err(|_| TransferError::NetworkUnavailable)?;
+
+        let Some(entry) = ledger.entries.iter().find(|entry| entry.key == key) else {
+            return Ok(0);
+        };
+        let LedgerEntryData::ContractData(data) = &entry.val else {
+            return Ok(0);
+        };
+        let ScVal::Map(Some(map)) = &data.val else {
+            return Ok(0);
+        };
+        for pair in map.iter() {
+            let ScVal::Symbol(symbol) = &pair.key else { continue };
+            if symbol.to_utf8_string_lossy() != "amount" {
+                continue;
+            }
+            if let ScVal::I128(parts) = &pair.val {
+                return Ok((i128::from(parts.hi) << 64) | i128::from(parts.lo));
+            }
+        }
+        Ok(0)
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +518,19 @@ mod tests {
     use stellar_xdr::{
         SorobanAddressCredentials, SorobanAuthorizedInvocation, VecM,
     };
+
+    #[tokio::test]
+    #[ignore = "reads a live mainnet USDC balance over RPC"]
+    async fn usdc_balance_reads_a_known_funded_wallet() {
+        let mainnet = Mainnet::new(super::super::DEFAULT_MAINNET_RPC_URL).unwrap();
+        // The onramp forward delivered ~0.5966 USDC to this smart wallet.
+        let bal = mainnet
+            .usdc_balance_of("CB3EIWJ6F25MBLHGO6A64IZIOPVYEKJ4QAD6EQEUHWUTVNCT3PSYB3TV")
+            .await
+            .unwrap();
+        println!("live USDC balance (base units) = {bal}");
+        assert!(bal > 0, "reader returned 0 for a funded wallet — SAC key/shape is wrong");
+    }
 
     #[test]
     fn usdc_base_units_handles_decimals_and_rejects_bad_input() {
