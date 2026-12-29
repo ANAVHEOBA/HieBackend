@@ -7,6 +7,7 @@ mod linq;
 mod models;
 mod offramp;
 mod passkey_login;
+mod pin;
 mod routes;
 mod service;
 mod session;

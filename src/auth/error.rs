@@ -40,6 +40,14 @@ pub(super) enum AuthError {
     KycUpgradeRequired { current: i16, required: i16 },
     /// Offramp pre-flight validation failed; the payload names the field.
     OfframpInvalidInput(&'static str),
+    /// No transaction PIN is set for this account yet.
+    PinNotSet,
+    /// Too many wrong PINs — temporarily locked.
+    PinLocked,
+    /// Wrong transaction PIN; the payload is attempts remaining.
+    PinIncorrect(u8),
+    /// PIN set/change validation failed; the payload names the problem.
+    PinInvalidInput(&'static str),
     /// No offramp order with that id belongs to this user.
     OfframpOrderNotFound,
     /// An onramp payout instruction was invalid; the field names the problem.
@@ -126,6 +134,46 @@ impl IntoResponse for AuthError {
                 )
                     .into_response();
             }
+            Self::PinNotSet => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: "pin_not_set",
+                        message: None,
+                    }),
+                )
+                    .into_response();
+            }
+            Self::PinLocked => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorBody {
+                        error: "pin_locked",
+                        message: Some("Too many attempts — try again in 15 minutes.".to_owned()),
+                    }),
+                )
+                    .into_response();
+            }
+            Self::PinIncorrect(remaining) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: "incorrect_pin",
+                        message: Some(remaining.to_string()),
+                    }),
+                )
+                    .into_response();
+            }
+            Self::PinInvalidInput(field) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: "pin_invalid_input",
+                        message: Some(field.to_owned()),
+                    }),
+                )
+                    .into_response();
+            }
             Self::LinqRejected(detail) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -152,6 +200,10 @@ impl IntoResponse for AuthError {
                     (StatusCode::GONE, "registration_unavailable", None)
                 }
                 Self::CredentialRejected => (StatusCode::BAD_REQUEST, "credential_rejected", None),
+                // Handled with bodies in the outer match; listed for exhaustiveness.
+                Self::PinNotSet | Self::PinLocked | Self::PinIncorrect(_) | Self::PinInvalidInput(_) => {
+                    (StatusCode::BAD_REQUEST, "pin_rejected", None)
+                }
                 Self::AppSessionRequired => (StatusCode::UNAUTHORIZED, "sign_in_required", None),
                 Self::PasskeyAlreadyRegistered => {
                     (StatusCode::CONFLICT, "passkey_already_registered", None)

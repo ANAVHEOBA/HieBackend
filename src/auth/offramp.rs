@@ -34,6 +34,7 @@ use webauthn_rs::prelude::{
 };
 
 use super::{
+    pin,
     REGISTRATION_TTL_SECONDS,
     controller::AuthState,
     error::AuthError,
@@ -425,7 +426,10 @@ pub(super) struct AuthorizeResponse {
 #[derive(Deserialize)]
 pub(super) struct ConfirmOrderRequest {
     authorization_id: Uuid,
-    credential: PublicKeyCredential,
+    /// Passkey assertion (the fast path) — or omit it and send `pin`.
+    credential: Option<PublicKeyCredential>,
+    /// Spenda's floor: the 6-digit transaction PIN, works on any device.
+    pin: Option<String>,
 }
 
 /// POST /offramp/orders/authorize — step 1 of paying: gate, verify the payee
@@ -596,6 +600,13 @@ pub(super) async fn create(
         .browser_id(&cookies)
         .ok_or(AuthError::PaymentAuthInvalid)?;
 
+    // 0. A PIN payment verifies first — wrong digits must not burn the
+    //    single-use authorization (Spenda lets you retype, so do we).
+    if req.credential.is_none() {
+        let pin = req.pin.as_deref().ok_or(AuthError::PaymentAuthInvalid)?;
+        pin::verify_payment_pin(&state.pool, user.user_id, pin).await?;
+    }
+
     // 1. Consume the authorization (single-use), bound to this user + browser.
     let mut tx = state.pool.begin().await?;
     let consumed = sqlx::query_as::<_, (DbJson<AuthorizedIntent>, DbJson<PasskeyAuthentication>)>(
@@ -611,32 +622,40 @@ pub(super) async fn create(
     .ok_or(AuthError::PaymentAuthInvalid)?;
     let (DbJson(intent), DbJson(challenge)) = consumed;
 
-    // 2. Verify the passkey signature. On failure we still commit the deletion,
-    //    so a rejected challenge can't be re-signed.
-    let Ok(result) = state
-        .service
-        .webauthn
-        .finish_passkey_authentication(&req.credential, &challenge)
-    else {
-        tx.commit().await?;
-        return Err(AuthError::CredentialRejected);
-    };
-    let credential_id = result.cred_id().as_slice();
-    let DbJson(mut passkey) = sqlx::query_scalar::<_, DbJson<Passkey>>(
-        "SELECT credential FROM passkeys WHERE user_id = $1 AND credential_id = $2 FOR UPDATE",
-    )
-    .bind(user.user_id)
-    .bind(credential_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(AuthError::CredentialRejected)?;
-    if passkey.update_credential(&result) == Some(true) {
-        sqlx::query("UPDATE passkeys SET credential = $1 WHERE user_id = $2 AND credential_id = $3")
+    // 2. Verify the passkey signature when one was sent (the PIN path was
+    //    verified above). On failure we still commit the deletion, so a
+    //    rejected challenge can't be re-signed.
+    if let Some(credential) = &req.credential {
+        let Ok(result) = state
+            .service
+            .webauthn
+            .finish_passkey_authentication(credential, &challenge)
+        else {
+            tx.commit().await?;
+            return Err(AuthError::CredentialRejected);
+        };
+        let credential_id = result.cred_id().as_slice();
+        let DbJson(mut passkey) = sqlx::query_scalar::<_, DbJson<Passkey>>(
+            "SELECT credential FROM passkeys WHERE user_id = $1 AND credential_id = $2 FOR UPDATE",
+        )
+        .bind(user.user_id)
+        .bind(credential_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AuthError::CredentialRejected)?;
+        if passkey.update_credential(&result) == Some(true) {
+            sqlx::query(
+                "UPDATE passkeys SET credential = $1 WHERE user_id = $2 AND credential_id = $3",
+            )
             .bind(DbJson(passkey))
             .bind(user.user_id)
             .bind(credential_id)
             .execute(&mut *tx)
             .await?;
+        }
+    } else {
+        // The challenge dies with the consumed authorization.
+        let _ = &challenge;
     }
     tx.commit().await?;
 

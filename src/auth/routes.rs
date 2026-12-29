@@ -8,6 +8,7 @@ use axum::{
 use std::sync::Arc;
 
 use super::{
+    pin,
     controller::{self, AuthState},
     deposits, google, linq, offramp, passkey_login, session, username, wallet, wallet_access,
 };
@@ -63,6 +64,7 @@ pub(super) fn router(state: AuthState) -> Router {
             "/auth/passkeys/wallet-access/finish",
             post(wallet_access::finish),
         )
+        .route("/auth/pin", get(pin::status).post(pin::set))
         .route("/auth/username", post(username::claim))
         .route("/users/{username}", get(username::lookup))
         .route("/kyc", get(linq::status))
