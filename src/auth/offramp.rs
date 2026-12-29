@@ -25,13 +25,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json as DbJson;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PublicKeyCredential, RequestChallengeResponse,
+    Passkey, PasskeyAuthentication, PublicKeyCredential, RequestChallengeResponse, Url,
 };
+
+use crate::stellar::{Assertion, TransferError, TransferRequest};
 
 use super::{
     pin,
@@ -104,6 +107,8 @@ enum OrderState {
     Processing,
     Completed,
     Failed,
+    /// The payout failed and the money was (or is being) sent back.
+    Refunded,
     Expired,
     /// A Linq status we don't recognise — surfaced rather than guessed.
     Unknown,
@@ -130,20 +135,24 @@ impl OrderState {
             | "crypto confirmed" => Self::Processing,
             // onramp emits "processing: in crypto queue", "processing: sending crypto", etc.
             other if other.starts_with("processing") => Self::Processing,
+            other if other.contains("refund") || other.contains("revers") => Self::Refunded,
             _ => Self::Unknown,
         }
     }
 
-    /// Completed/Failed/Expired are final — a later event never reopens them.
+    /// Final states — a later event never reopens them.
     fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Expired)
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Refunded | Self::Expired
+        )
     }
 
     fn rank(&self) -> u8 {
         match self {
             Self::Initiated => 0,
             Self::Processing => 1,
-            Self::Completed | Self::Failed | Self::Expired => 2,
+            Self::Completed | Self::Failed | Self::Refunded | Self::Expired => 2,
             Self::Unknown => 0,
         }
     }
@@ -155,7 +164,9 @@ impl OrderState {
 /// This is what keeps an out-of-order "processing" from clobbering an already
 /// "completed" order when the webhook and the poll race.
 fn should_advance(current: &OrderState, next: &OrderState) -> bool {
-    if current.is_terminal() || matches!(next, OrderState::Unknown) {
+    if matches!((current, next), (OrderState::Failed, OrderState::Refunded)) {
+        true // a failed payout can still be refunded afterwards
+    } else if current.is_terminal() || matches!(next, OrderState::Unknown) {
         false
     } else if next.is_terminal() {
         true
@@ -286,10 +297,22 @@ struct OrderRow {
     refund_address: Option<String>,
     tx_hash: Option<String>,
     deposit_tx_hash: Option<String>,
+    deposit_claimed: bool,
     created_at_unix: i64,
     expires_at_unix: Option<i64>,
     completed_at_unix: Option<i64>,
     expired: bool,
+}
+
+/// Where the user's own USDC is, separate from Linq's payout status.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DepositState {
+    /// Still in the wallet.
+    Unsent,
+    /// Broadcast (or about to be); the network has not confirmed it yet.
+    Sending,
+    Sent,
 }
 
 #[derive(Serialize)]
@@ -316,8 +339,9 @@ pub(super) struct OrderView {
     manual_deposit: bool,
     refund_address: Option<String>,
     tx_hash: Option<String>,
-    /// The hash of the user's on-chain deposit send, once broadcast.
+    /// The hash of the user's on-chain deposit send, once confirmed.
     deposit_tx_hash: Option<String>,
+    deposit_state: DepositState,
     created_at_unix: i64,
     expires_at_unix: Option<i64>,
     completed_at_unix: Option<i64>,
@@ -325,8 +349,22 @@ pub(super) struct OrderView {
 
 impl From<OrderRow> for OrderView {
     fn from(row: OrderRow) -> Self {
-        let state = OrderState::derive(&row.status, row.expired);
+        let deposit_state = if row.deposit_tx_hash.is_some() {
+            DepositState::Sent
+        } else if row.deposit_claimed {
+            DepositState::Sending
+        } else {
+            DepositState::Unsent
+        };
+        // Once the money is on its way the deposit window no longer applies,
+        // even if Linq has not noticed the deposit yet.
+        let sent = deposit_state != DepositState::Unsent;
+        let state = match OrderState::derive(&row.status, row.expired && !sent) {
+            OrderState::Initiated if sent => OrderState::Processing,
+            state => state,
+        };
         Self {
+            deposit_state,
             id: row.id,
             linq_order_id: row.linq_order_id,
             idempotency_key: row.idempotency_key,
@@ -367,7 +405,7 @@ async fn load_order(
         "SELECT id, linq_order_id, idempotency_key, status, chain, coin, coin_type, wallet_address,
                 amount_ngn, amount_stablecoin, rate, currency,
                 bank_account, bank_code, bank_name, account_name, manual_deposit, refund_address,
-                tx_hash, deposit_tx_hash,
+                tx_hash, deposit_tx_hash, deposit_claimed_at IS NOT NULL AS deposit_claimed,
                 EXTRACT(EPOCH FROM created_at)::bigint AS created_at_unix,
                 EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at_unix,
                 EXTRACT(EPOCH FROM completed_at)::bigint AS completed_at_unix,
@@ -447,85 +485,7 @@ pub(super) async fn authorize(
         .signed_in_user(&cookies)
         .await?
         .ok_or(AuthError::AppSessionRequired)?;
-
-    // Before-checker: identity must be verified before funds move.
-    linq::require_tier(&state.pool, user.user_id, KYC_TIER_VERIFIED).await?;
-
-    // Validate the payout amount.
-    match (req.amount_ngn, req.amount_stablecoin) {
-        (Some(_), Some(_)) => return Err(AuthError::OfframpInvalidInput("amount_ambiguous")),
-        (None, None) => return Err(AuthError::OfframpInvalidInput("amount_required")),
-        (Some(value), None) | (None, Some(value)) if !(value > 0.0 && value.is_finite()) => {
-            return Err(AuthError::OfframpInvalidInput("amount_must_be_positive"));
-        }
-        _ => {}
-    }
-
-    // Linq publishes no payout floor, but the Nigerian NIP rail's is ₦100
-    // (OPay's own amount band starts there). Reject below it with a clear
-    // code now, instead of letting Linq bounce the order after the user has
-    // already completed the passkey ceremony. A cold rate cache skips the
-    // stablecoin-side check rather than blocking the order on a fetch.
-    const MIN_PAYOUT_NGN: f64 = 100.0;
-    let approx_ngn = match (req.amount_ngn, req.amount_stablecoin) {
-        (Some(ngn), _) => Some(ngn),
-        (_, Some(stable)) => rate_cache()
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|cached| stable * cached.rate),
-        _ => None,
-    };
-    if approx_ngn.is_some_and(|ngn| ngn < MIN_PAYOUT_NGN) {
-        return Err(AuthError::OfframpInvalidInput("amount_below_minimum"));
-    }
-
-    // Resolve + verify the destination now, so the user signs for a concrete,
-    // bank-confirmed payee.
-    let destination = resolve_destination(&state.pool, user.user_id, &req).await?;
-
-    let intent = AuthorizedIntent {
-        amount_ngn: req.amount_ngn,
-        amount_stablecoin: req.amount_stablecoin,
-        // Default to USDC on Stellar: the user's smart wallet is a Stellar
-        // Soroban account, so it can only send the deposit on Stellar.
-        chain: Some(
-            req.chain
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .unwrap_or("stellar")
-                .to_owned(),
-        ),
-        coin: Some(
-            req.coin
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .unwrap_or("usdc")
-                .to_owned(),
-        ),
-        manual_deposit: req.manual_deposit.unwrap_or(false),
-        refund_address: req
-            .refund_address
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .map(str::to_owned),
-        idempotency_key: req
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        bank_code: destination.bank_code,
-        account_number: destination.account_number,
-        account_name: destination.account_name,
-        bank_name: destination.bank_name,
-        beneficiary_id: destination.beneficiary_id,
-        save_beneficiary: destination.save,
-    };
+    let intent = build_intent(&state, user.user_id, &req).await?;
 
     // The user must have a passkey to authorize a payment — it is the signature.
     let passkeys: Vec<Passkey> =
@@ -580,6 +540,94 @@ pub(super) async fn authorize(
             summary,
         }),
     ))
+}
+
+/// Gate and validate a payout request, and pin it to a bank-verified payee.
+async fn build_intent(
+    state: &AuthState,
+    user_id: Uuid,
+    req: &CreateOrderRequest,
+) -> Result<AuthorizedIntent, AuthError> {
+    // Before-checker: identity must be verified before funds move.
+    linq::require_tier(&state.pool, user_id, KYC_TIER_VERIFIED).await?;
+
+    // Validate the payout amount.
+    match (req.amount_ngn, req.amount_stablecoin) {
+        (Some(_), Some(_)) => return Err(AuthError::OfframpInvalidInput("amount_ambiguous")),
+        (None, None) => return Err(AuthError::OfframpInvalidInput("amount_required")),
+        (Some(value), None) | (None, Some(value)) if !(value > 0.0 && value.is_finite()) => {
+            return Err(AuthError::OfframpInvalidInput("amount_must_be_positive"));
+        }
+        _ => {}
+    }
+
+    // Linq publishes no payout floor, but the Nigerian NIP rail's is ₦100
+    // (OPay's own amount band starts there). Reject below it with a clear
+    // code now, instead of letting Linq bounce the order after the user has
+    // already completed the passkey ceremony. A cold rate cache skips the
+    // stablecoin-side check rather than blocking the order on a fetch.
+    const MIN_PAYOUT_NGN: f64 = 100.0;
+    let approx_ngn = match (req.amount_ngn, req.amount_stablecoin) {
+        (Some(ngn), _) => Some(ngn),
+        (_, Some(stable)) => rate_cache()
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|cached| stable * cached.rate),
+        _ => None,
+    };
+    if approx_ngn.is_some_and(|ngn| ngn < MIN_PAYOUT_NGN) {
+        return Err(AuthError::OfframpInvalidInput("amount_below_minimum"));
+    }
+
+    // Resolve + verify the destination now, so the user signs for a concrete,
+    // bank-confirmed payee.
+    let destination = resolve_destination(&state.pool, user_id, req).await?;
+
+    let intent = AuthorizedIntent {
+        amount_ngn: req.amount_ngn,
+        amount_stablecoin: req.amount_stablecoin,
+        // Default to USDC on Stellar: the user's smart wallet is a Stellar
+        // Soroban account, so it can only send the deposit on Stellar.
+        chain: Some(
+            req.chain
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .unwrap_or("stellar")
+                .to_owned(),
+        ),
+        coin: Some(
+            req.coin
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .unwrap_or("usdc")
+                .to_owned(),
+        ),
+        manual_deposit: req.manual_deposit.unwrap_or(false),
+        refund_address: req
+            .refund_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned),
+        idempotency_key: req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        bank_code: destination.bank_code,
+        account_number: destination.account_number,
+        account_name: destination.account_name,
+        bank_name: destination.bank_name,
+        beneficiary_id: destination.beneficiary_id,
+        save_beneficiary: destination.save,
+    };
+
+    Ok(intent)
 }
 
 /// POST /offramp/orders — step 2 of paying: verify the passkey assertion that
@@ -659,23 +707,33 @@ pub(super) async fn create(
     }
     tx.commit().await?;
 
+    place_order(&state, user.user_id, &intent).await.map(Json)
+}
+
+/// Create the order at Linq and store it. Moves no money. Idempotent on the
+/// intent's key.
+async fn place_order(
+    state: &AuthState,
+    user_id: Uuid,
+    intent: &AuthorizedIntent,
+) -> Result<OrderView, AuthError> {
     // 3. Idempotent short-circuit: a prior create for this signed key exists.
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM offramp_orders WHERE user_id = $1 AND idempotency_key = $2",
     )
-    .bind(user.user_id)
+    .bind(user_id)
     .bind(&intent.idempotency_key)
     .fetch_optional(&state.pool)
     .await?;
     if let Some(existing) = existing {
-        if let Some(view) = load_order(&state.pool, user.user_id, existing).await? {
-            return Ok(Json(view));
+        if let Some(view) = load_order(&state.pool, user_id, existing).await? {
+            return Ok(view);
         }
     }
 
     // 4. Create the order at Linq from the signed intent.
     let linq = linq::client().ok_or(AuthError::LinqUnavailable)?;
-    let customer_ref = user.user_id.to_string();
+    let customer_ref = user_id.to_string();
     let response: LinqOfframpResponse = linq
         .post(
             "/b2b/offramp",
@@ -736,7 +794,7 @@ pub(super) async fn create(
          RETURNING id",
     )
     .bind(Uuid::new_v4())
-    .bind(user.user_id)
+    .bind(user_id)
     .bind(&response.id)
     .bind(&intent.idempotency_key)
     .bind(&stored_chain)
@@ -764,7 +822,7 @@ pub(super) async fn create(
             "UPDATE beneficiaries SET last_used_at = now() WHERE id = $1 AND user_id = $2",
         )
         .bind(beneficiary_id)
-        .bind(user.user_id)
+        .bind(user_id)
         .execute(&state.pool)
         .await;
     } else if intent.save_beneficiary {
@@ -774,12 +832,11 @@ pub(super) async fn create(
             account_number: intent.account_number.clone(),
             bank_code: intent.bank_code.clone(),
         };
-        let _ = upsert_beneficiary(&state.pool, user.user_id, &account, None, true).await;
+        let _ = upsert_beneficiary(&state.pool, user_id, &account, None, true).await;
     }
 
-    load_order(&state.pool, user.user_id, id)
+    load_order(&state.pool, user_id, id)
         .await?
-        .map(Json)
         .ok_or(AuthError::OfframpOrderNotFound)
 }
 
@@ -812,12 +869,17 @@ pub(super) async fn list(
         "SELECT id, linq_order_id, idempotency_key, status, chain, coin, coin_type, wallet_address,
                 amount_ngn, amount_stablecoin, rate, currency,
                 bank_account, bank_code, bank_name, account_name, manual_deposit, refund_address,
-                tx_hash, deposit_tx_hash,
+                tx_hash, deposit_tx_hash, deposit_claimed_at IS NOT NULL AS deposit_claimed,
                 EXTRACT(EPOCH FROM created_at)::bigint AS created_at_unix,
                 EXTRACT(EPOCH FROM expires_at)::bigint AS expires_at_unix,
                 EXTRACT(EPOCH FROM completed_at)::bigint AS completed_at_unix,
                 (expires_at IS NOT NULL AND now() > expires_at) AS expired
-         FROM offramp_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50",
+         FROM offramp_orders
+         -- A payment that was reviewed but never approved isn't history.
+         WHERE user_id = $1
+           AND (deposit_auth_xdr IS NULL OR deposit_claimed_at IS NOT NULL
+                OR deposit_tx_hash IS NOT NULL)
+         ORDER BY created_at DESC LIMIT 50",
     )
     .bind(user.user_id)
     .fetch_all(&state.pool)
@@ -1292,6 +1354,10 @@ async fn reconcile_once(
             }
         }
         Err(error) => tracing::warn!(error = %error, "reconcile: loading open onramp orders failed"),
+    }
+
+    if let Some(stellar) = stellar {
+        resolve_deposits(pool, stellar).await;
     }
 
     // 4. Deliver completed onramp orders: forward the USDC Linq settled to our
@@ -1919,7 +1985,7 @@ pub(super) async fn receipt(
     // receipt is only frozen once the hash is in.
     let cacheable = match OrderState::derive(&view.status, false) {
         OrderState::Completed => view.tx_hash.is_some(),
-        OrderState::Failed | OrderState::Expired => true,
+        OrderState::Refunded | OrderState::Expired => true,
         _ => false,
     };
     let receipt = Receipt::from_order(view, user.first_name.or(user.username));
@@ -1936,36 +2002,42 @@ pub(super) async fn receipt(
 // ===========================================================================
 // On-chain deposit send: the passkey-controlled smart wallet pays Linq.
 //
-// The offramp order gives a Stellar deposit address; the user must send USDC to
-// it from their wallet, and that on-chain send is the real value movement
-// (OPay's CashVerifyOptDialog equivalent). The private key lives only in the
-// user's authenticator, so the frontend passkey-signs the Soroban authorization
-// and posts it here; the backend confirms it is exactly this order's transfer,
-// sponsors the fee, and broadcasts it. `tx_hash` stays Linq's settlement hash;
-// this records `deposit_tx_hash`.
+// The order gives a Stellar deposit address and the user pays it from their
+// smart wallet. `prepare_payment` creates the order and the exact transfer to
+// sign; one passkey approval (`submit_send`) then moves the money. `tx_hash`
+// stays Linq's settlement hash; `deposit_tx_hash` is this transfer's.
 // ===========================================================================
 
-/// What the frontend needs to passkey-sign the deposit transfer. It builds and
-/// signs `USDC.transfer(from, to, amount)` with its wallet SDK, then posts the
-/// signed entry to submit-send.
+/// Unpaid orders a user may open in a deposit window. They cost nothing, but
+/// each one is a real order at Linq.
+const MAX_UNPAID_ORDERS: i64 = 20;
+
 #[derive(Serialize)]
-pub(super) struct SendInstructions {
-    network_passphrase: &'static str,
-    /// The USDC Stellar Asset Contract to invoke `transfer` on.
-    usdc_contract: String,
-    /// The user's smart-wallet contract (transfer `from`).
-    from: String,
-    /// Linq's deposit address for this order (transfer `to`).
-    to: String,
-    /// Amount in USDC base units (10^7 per USDC).
-    amount: String,
-    decimals: u32,
+pub(super) struct PreparedPayment {
+    order: OrderView,
+    /// Options for `navigator.credentials.get`. The challenge is the transfer.
+    #[serde(rename = "publicKey")]
+    public_key: serde_json::Value,
 }
 
 #[derive(Deserialize)]
 pub(super) struct SubmitSendRequest {
-    /// The frontend-signed `SorobanAuthorizationEntry`, base64 XDR.
-    signed_auth_entry_xdr: String,
+    credential: PublicKeyCredential,
+}
+
+/// The passkey that controls the user's wallet. Other passkeys on the account
+/// can sign in, but the wallet contract only knows this one.
+async fn wallet_passkey(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Passkey, AuthError> {
+    sqlx::query_scalar::<_, DbJson<Passkey>>(
+        "SELECT p.credential FROM stellar_wallets w
+         JOIN passkeys p ON p.user_id = w.user_id AND p.credential_id = w.credential_id
+         WHERE w.user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .map(|DbJson(passkey)| passkey)
+    .ok_or(AuthError::WalletNotLinked)
 }
 
 async fn wallet_contract(pool: &sqlx::PgPool, user_id: Uuid) -> Result<String, AuthError> {
@@ -2000,48 +2072,16 @@ async fn check_sendable(
     Ok((wallet, amount))
 }
 
-/// POST /offramp/orders/{id}/send/prepare — the parameters to passkey-sign.
-pub(super) async fn prepare_send(
+/// POST /offramp/orders/prepare — create the order and the exact transfer for
+/// the user to approve. Runs while they read the review, so Pay opens the
+/// passkey at once. No money moves here.
+pub(super) async fn prepare_payment(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     cookies: CookieJar,
-    Path(id): Path<Uuid>,
-) -> Result<Json<SendInstructions>, AuthError> {
-    let user = state
-        .signed_in_user(&cookies)
-        .await?
-        .ok_or(AuthError::AppSessionRequired)?;
-    // Don't ask the user to sign something we can't then submit.
-    if state.stellar.is_none() {
-        return Err(AuthError::Transfer(crate::stellar::TransferError::SigningUnavailable));
-    }
-    let order = load_order(&state.pool, user.user_id, id)
-        .await?
-        .ok_or(AuthError::OfframpOrderNotFound)?;
-    if order.deposit_tx_hash.is_some() {
-        return Err(AuthError::OfframpNotSendable);
-    }
-    let (wallet, amount) = check_sendable(&state, user.user_id, &order).await?;
-    let usdc = crate::stellar::usdc_contract().map_err(AuthError::Transfer)?;
-    Ok(Json(SendInstructions {
-        network_passphrase: crate::stellar::network_passphrase(),
-        usdc_contract: usdc.to_string(),
-        from: wallet,
-        to: order.wallet_address,
-        amount: amount.to_string(),
-        decimals: crate::stellar::USDC_DECIMALS,
-    }))
-}
-
-/// POST /offramp/orders/{id}/send — validate, sponsor, and broadcast the
-/// passkey-signed deposit transfer. Idempotent: a repeat after a successful
-/// send returns the order; concurrent sends are serialised by a claim so the
-/// user's funds are only ever broadcast once.
-pub(super) async fn submit_send(
-    State(state): State<Arc<AuthState>>,
-    cookies: CookieJar,
-    Path(id): Path<Uuid>,
-    Json(req): Json<SubmitSendRequest>,
-) -> Result<Json<OrderView>, AuthError> {
+    Json(req): Json<CreateOrderRequest>,
+) -> Result<Json<PreparedPayment>, AuthError> {
+    state.check_origin(&headers)?;
     let user = state
         .signed_in_user(&cookies)
         .await?
@@ -2049,80 +2089,325 @@ pub(super) async fn submit_send(
     let mainnet = state
         .stellar
         .as_ref()
-        .ok_or(AuthError::Transfer(crate::stellar::TransferError::SigningUnavailable))?;
+        .ok_or(AuthError::Transfer(TransferError::SigningUnavailable))?;
+    let passkey = wallet_passkey(&state.pool, user.user_id).await?;
 
-    let order = load_order(&state.pool, user.user_id, id)
-        .await?
-        .ok_or(AuthError::OfframpOrderNotFound)?;
-    if order.deposit_tx_hash.is_some() {
-        return Ok(Json(order)); // already sent
-    }
-    let (wallet, amount) = check_sendable(&state, user.user_id, &order).await?;
+    let mut intent = build_intent(&state, user.user_id, &req).await?;
+    // The smart wallet can only pay in USDC on Stellar.
+    intent.chain = Some("stellar".to_owned());
+    intent.coin = Some("usdc".to_owned());
+    intent.manual_deposit = false;
+    // Linq can't pay a contract wallet, so a refund comes back to our treasury.
+    intent.refund_address = mainnet.source_account.clone();
 
-    // Claim the order before broadcasting, so two concurrent submits can't both
-    // move the funds. A stale claim (a crash mid-send) is reclaimable.
-    let claimed: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE offramp_orders SET deposit_claimed_at = now(), updated_at = now()
-         WHERE id = $1 AND user_id = $2 AND deposit_tx_hash IS NULL
-           AND (deposit_claimed_at IS NULL OR deposit_claimed_at < now() - interval '2 minutes')
-         RETURNING id",
+    let unpaid: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM offramp_orders
+         WHERE user_id = $1 AND deposit_claimed_at IS NULL AND deposit_tx_hash IS NULL
+           AND created_at > now() - interval '10 minutes'",
     )
-    .bind(id)
     .bind(user.user_id)
-    .fetch_optional(&state.pool)
+    .fetch_one(&state.pool)
     .await?;
-    if claimed.is_none() {
-        // Either it just finished (return it) or another send is in flight.
-        let now = load_order(&state.pool, user.user_id, id)
-            .await?
-            .ok_or(AuthError::OfframpOrderNotFound)?;
-        return if now.deposit_tx_hash.is_some() {
-            Ok(Json(now))
-        } else {
-            Err(AuthError::OfframpSendInProgress)
-        };
+    if unpaid >= MAX_UNPAID_ORDERS {
+        return Err(AuthError::LinqRateLimited);
     }
 
-    let outcome = mainnet
-        .sponsor_and_submit_transfer(crate::stellar::TransferRequest {
+    let order = place_order(&state, user.user_id, &intent).await?;
+    let (wallet, amount) = check_sendable(&state, user.user_id, &order).await?;
+    // Never ask the user to sign for more than they typed.
+    if let Some(asked) = intent.amount_stablecoin {
+        if amount > (asked * 1e7).ceil() as i128 {
+            tracing::error!(order = %order.id, "Linq asked for more than the requested amount");
+            return Err(AuthError::LinqProviderUnavailable);
+        }
+    }
+    let (auth_xdr, challenge) = mainnet
+        .prepare_transfer(&TransferRequest {
             wallet_contract: &wallet,
             destination: &order.wallet_address,
             amount,
-            signed_auth_entry_xdr: req.signed_auth_entry_xdr.trim(),
         })
-        .await;
+        .await
+        .map_err(AuthError::Transfer)?;
+    let stored = sqlx::query(
+        "UPDATE offramp_orders SET deposit_auth_xdr = $3, updated_at = now()
+         WHERE id = $1 AND user_id = $2 AND deposit_claimed_at IS NULL AND deposit_tx_hash IS NULL",
+    )
+    .bind(order.id)
+    .bind(user.user_id)
+    .bind(&auth_xdr)
+    .execute(&state.pool)
+    .await?
+    .rows_affected();
+    if stored == 0 {
+        return Err(AuthError::OfframpSendInProgress);
+    }
 
-    match outcome {
+    let rp_id = Url::parse(&state.allowed_origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    Ok(Json(PreparedPayment {
+        order,
+        public_key: serde_json::json!({
+            "challenge": BASE64_URL_SAFE_NO_PAD.encode(challenge),
+            "rpId": rp_id,
+            "timeout": REGISTRATION_TTL_SECONDS * 1000,
+            "userVerification": "required",
+            "allowCredentials": [{ "type": "public-key", "id": BASE64_URL_SAFE_NO_PAD.encode(passkey.cred_id()) }],
+        }),
+    }))
+}
+
+/// Refuse an assertion that isn't for this transfer, by this wallet's passkey,
+/// from our own site. The contract checks the signature itself.
+fn check_assertion(
+    credential: &PublicKeyCredential,
+    passkey: &Passkey,
+    challenge: &[u8; 32],
+    origin: &str,
+) -> Result<(), AuthError> {
+    #[derive(Deserialize)]
+    struct ClientData {
+        challenge: String,
+        origin: String,
+    }
+    let client: ClientData = serde_json::from_slice(credential.response.client_data_json.as_ref())
+        .map_err(|_| AuthError::CredentialRejected)?;
+    let raw_id: &[u8] = credential.raw_id.as_ref();
+    if raw_id != passkey.cred_id().as_slice() || client.origin != origin {
+        return Err(AuthError::CredentialRejected);
+    }
+    if client.challenge != BASE64_URL_SAFE_NO_PAD.encode(challenge) {
+        return Err(AuthError::PaymentAuthInvalid);
+    }
+    Ok(())
+}
+
+/// POST /offramp/orders/{id}/send — the user's one approval: check it, pay the
+/// fee, and broadcast. Answers when the transfer is confirmed. If the network
+/// goes quiet after broadcasting, the order stays `sending` and the reconciler
+/// settles it; it is never sent a second time.
+pub(super) async fn submit_send(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SubmitSendRequest>,
+) -> Result<Json<OrderView>, AuthError> {
+    state.check_origin(&headers)?;
+    let user = state
+        .signed_in_user(&cookies)
+        .await?
+        .ok_or(AuthError::AppSessionRequired)?;
+    let user_id = user.user_id;
+    if state.stellar.is_none() {
+        return Err(AuthError::Transfer(TransferError::SigningUnavailable));
+    }
+
+    let order = load_order(&state.pool, user_id, id)
+        .await?
+        .ok_or(AuthError::OfframpOrderNotFound)?;
+    if order.deposit_state != DepositState::Unsent {
+        return Ok(Json(order)); // already sent, or on its way
+    }
+    let (wallet, amount) = check_sendable(&state, user_id, &order).await?;
+    let auth_xdr: String = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT deposit_auth_xdr FROM offramp_orders WHERE id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_one(&state.pool)
+    .await?
+    .ok_or(AuthError::PaymentAuthInvalid)?;
+    let passkey = wallet_passkey(&state.pool, user_id).await?;
+    let challenge = crate::stellar::transfer_challenge(&auth_xdr).map_err(AuthError::Transfer)?;
+    check_assertion(&req.credential, &passkey, &challenge, &state.allowed_origin)?;
+
+    // Claim it, so two taps can't both broadcast.
+    let claimed = sqlx::query(
+        "UPDATE offramp_orders SET deposit_claimed_at = now(), updated_at = now()
+         WHERE id = $1 AND user_id = $2 AND deposit_auth_xdr = $3
+           AND deposit_tx_hash IS NULL AND deposit_claimed_at IS NULL",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(&auth_xdr)
+    .execute(&state.pool)
+    .await?
+    .rows_affected();
+    if claimed == 1 {
+        // On its own task: closing the app must not cut a payment in half.
+        let task = {
+            let state = state.clone();
+            let destination = order.wallet_address.clone();
+            tokio::spawn(async move {
+                let request = TransferRequest {
+                    wallet_contract: &wallet,
+                    destination: &destination,
+                    amount,
+                };
+                send_claimed(&state, id, &request, &auth_xdr, &passkey, &req.credential).await
+            })
+        };
+        // A panic leaves the claim in place for the reconciler.
+        task.await.unwrap_or(Ok(()))?;
+    }
+
+    load_order(&state.pool, user_id, id)
+        .await?
+        .map(Json)
+        .ok_or(AuthError::OfframpOrderNotFound)
+}
+
+/// Send a claimed order's transfer. `Err` means the money definitely did not
+/// move and the claim was released; `Ok` means sent, or unknown and still held.
+async fn send_claimed(
+    state: &AuthState,
+    id: Uuid,
+    request: &TransferRequest<'_>,
+    auth_xdr: &str,
+    passkey: &Passkey,
+    credential: &PublicKeyCredential,
+) -> Result<(), AuthError> {
+    match try_send(state, id, request, auth_xdr, passkey, credential).await {
         Ok(hash) => {
             sqlx::query(
-                "UPDATE offramp_orders
-                     SET deposit_tx_hash = COALESCE(deposit_tx_hash, $3), updated_at = now()
-                 WHERE id = $1 AND user_id = $2",
+                "UPDATE offramp_orders SET deposit_tx_hash = $2, updated_at = now() WHERE id = $1",
             )
             .bind(id)
-            .bind(user.user_id)
             .bind(&hash)
             .execute(&state.pool)
             .await?;
+            Ok(())
         }
-        Err(error) => {
-            // Release the claim so the user can retry.
-            sqlx::query(
-                "UPDATE offramp_orders SET deposit_claimed_at = NULL, updated_at = now()
-                 WHERE id = $1 AND user_id = $2 AND deposit_tx_hash IS NULL",
-            )
-            .bind(id)
-            .bind(user.user_id)
-            .execute(&state.pool)
-            .await?;
-            return Err(AuthError::Transfer(error));
+        Err(SendFailure::Unknown) => {
+            tracing::warn!(order = %id, "transfer result unknown; left to the reconciler");
+            Ok(())
+        }
+        Err(SendFailure::NotSent(error)) => {
+            release_deposit(&state.pool, id).await?;
+            Err(error)
         }
     }
+}
 
-    let updated = load_order(&state.pool, user.user_id, id)
-        .await?
-        .ok_or(AuthError::OfframpOrderNotFound)?;
-    Ok(Json(updated))
+enum SendFailure {
+    /// The funds did not move.
+    NotSent(AuthError),
+    /// It was broadcast, but we don't know how it ended.
+    Unknown,
+}
+
+async fn try_send(
+    state: &AuthState,
+    id: Uuid,
+    request: &TransferRequest<'_>,
+    auth_xdr: &str,
+    passkey: &Passkey,
+    credential: &PublicKeyCredential,
+) -> Result<String, SendFailure> {
+    let not_sent = |error| SendFailure::NotSent(AuthError::Transfer(error));
+    let mainnet = state
+        .stellar
+        .as_ref()
+        .ok_or(not_sent(TransferError::SigningUnavailable))?;
+    let entry = mainnet
+        .authorize_transfer(
+            auth_xdr,
+            passkey,
+            &Assertion {
+                authenticator_data: credential.response.authenticator_data.as_ref(),
+                client_data_json: credential.response.client_data_json.as_ref(),
+                signature_der: credential.response.signature.as_ref(),
+            },
+        )
+        .map_err(not_sent)?;
+
+    let mut last = TransferError::Rejected;
+    for _ in 0..crate::stellar::SUBMIT_ATTEMPTS {
+        let (transaction, hash) = mainnet
+            .sponsor_transfer(request, entry.clone())
+            .await
+            .map_err(not_sent)?;
+        // Written before broadcasting, so the result can always be looked up.
+        sqlx::query("UPDATE offramp_orders SET deposit_submitted_hash = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&hash)
+            .execute(&state.pool)
+            .await
+            .map_err(|error| SendFailure::NotSent(error.into()))?;
+        match mainnet.broadcast(&transaction).await {
+            Ok(()) => return Ok(hash),
+            // Refused outright. The authorization's nonce is single-use, so
+            // trying again can't pay twice.
+            Err(error @ TransferError::Rejected) => last = error,
+            Err(_) => return Err(SendFailure::Unknown),
+        }
+    }
+    Err(not_sent(last))
+}
+
+/// The transfer didn't happen: let the order be paid again.
+async fn release_deposit(pool: &sqlx::PgPool, id: Uuid) -> Result<(), AuthError> {
+    sqlx::query(
+        "UPDATE offramp_orders
+         SET deposit_claimed_at = NULL, deposit_submitted_hash = NULL, updated_at = now()
+         WHERE id = $1 AND deposit_tx_hash IS NULL",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Settle transfers whose result was lost (network drop, restart mid-send) by
+/// asking the network what happened to the hash we stored.
+async fn resolve_deposits(pool: &sqlx::PgPool, stellar: &crate::stellar::Mainnet) {
+    // `stale`: past the transaction's own 5-minute validity, so a transfer the
+    // network has never seen can no longer land.
+    let rows = sqlx::query_as::<_, (Uuid, Option<String>, bool)>(
+        "SELECT id, deposit_submitted_hash, deposit_claimed_at < now() - interval '10 minutes'
+         FROM offramp_orders
+         WHERE deposit_claimed_at < now() - interval '90 seconds' AND deposit_tx_hash IS NULL
+         ORDER BY deposit_claimed_at LIMIT 50",
+    )
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "reconcile: loading unresolved deposits failed");
+            return;
+        }
+    };
+    for (id, hash, stale) in rows {
+        let outcome = match &hash {
+            Some(hash) => match stellar.transfer_outcome(hash).await {
+                Ok(outcome) => outcome,
+                Err(_) => continue, // can't tell yet — ask again next pass
+            },
+            None => None,
+        };
+        match outcome {
+            Some(true) => {
+                let _ = sqlx::query(
+                    "UPDATE offramp_orders SET deposit_tx_hash = $2, updated_at = now()
+                     WHERE id = $1 AND deposit_tx_hash IS NULL",
+                )
+                .bind(id)
+                .bind(&hash)
+                .execute(pool)
+                .await;
+            }
+            Some(false) => {
+                let _ = release_deposit(pool, id).await;
+            }
+            None if stale => {
+                let _ = release_deposit(pool, id).await;
+            }
+            None => {}
+        }
+    }
 }
 
 // ===========================================================================

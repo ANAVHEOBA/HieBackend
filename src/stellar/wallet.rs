@@ -333,7 +333,7 @@ fn p256_key(passkey: &Passkey) -> Option<&webauthn_rs::prelude::COSEEC2Key> {
     }
 }
 
-fn passkey_signer(
+pub(super) fn passkey_signer(
     passkey: &Passkey,
     verifier: &ScAddress,
 ) -> Result<(Uint256, ScVal), WalletError> {
@@ -491,11 +491,11 @@ fn map_field<'a>(value: &'a ScVal, key: &str) -> Option<&'a ScVal> {
     }
 }
 
-fn symbol(name: &str) -> ScVal {
+pub(super) fn symbol(name: &str) -> ScVal {
     ScVal::Symbol(ScSymbol(name.try_into().expect("short static symbol")))
 }
 
-fn vector(values: Vec<ScVal>) -> ScVal {
+pub(super) fn vector(values: Vec<ScVal>) -> ScVal {
     ScVal::Vec(Some(ScVec(
         values.try_into().expect("short contract vector"),
     )))

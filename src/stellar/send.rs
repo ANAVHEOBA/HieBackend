@@ -1,14 +1,11 @@
 //! Offramp deposit send: the user's passkey-controlled smart wallet transfers
 //! USDC to Linq's deposit address, sponsored by the server fee payer.
 //!
-//! The private key never leaves the user's authenticator. The frontend's
-//! wallet SDK passkey-signs the Soroban authorization entry (it alone knows the
-//! OpenZeppelin webauthn verifier's signature format); the backend's job is to
-//! make sure that signed entry authorizes *exactly* the transfer the order
-//! calls for — same token, same wallet, same destination, same amount, nothing
-//! nested — and then pay the fee and broadcast it. A mismatched or tampered
-//! entry is refused before anything is signed or sent, so this endpoint can
-//! never be steered into moving funds anywhere but the order's deposit address.
+//! The private key never leaves the user's authenticator. The server builds
+//! the authorization entry for the order's exact transfer, the passkey signs
+//! its digest, and the server checks the entry again, pays the fee, and
+//! broadcasts it. The entry comes from storage, never from the client, so this
+//! can't be steered into moving funds anywhere but the order's deposit address.
 
 use std::time::Duration;
 
@@ -16,16 +13,24 @@ use sha2::{Digest, Sha256};
 use stellar_rpc_client::{AuthMode, Error as RpcError};
 use stellar_xdr::{
     AccountId, AlphaNum4, Asset, AssetCode4, ContractDataDurability, ContractId,
-    ContractIdPreimage, Hash, HashIdPreimage, HashIdPreimageContractId, HostFunction, Int128Parts,
+    ContractIdPreimage, DiagnosticEvent, Hash, HashIdPreimage, HashIdPreimageContractId, HostFunction, Int128Parts,
     InvokeContractArgs, InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyContractData,
     Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ReadXdr,
     ScAddress, ScSymbol, ScVal, SequenceNumber, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, SorobanTransactionData, TimeBounds, TimePoint,
+    SorobanAddressCredentials, SorobanAuthorizedInvocation, SorobanCredentials,
+    SorobanTransactionData, TimeBounds, TimePoint,
     Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, WriteXdr,
 };
 use time::OffsetDateTime;
 
-use super::{MAINNET_PASSPHRASE, Mainnet, RPC_TIMEOUT};
+use uuid::Uuid;
+use webauthn_rs::prelude::Passkey;
+
+use super::{
+    MAINNET_PASSPHRASE, Mainnet, RPC_TIMEOUT,
+    passkey::{self, Assertion},
+    wallet::passkey_signer,
+};
 
 const BASE_FEE: u32 = 100;
 const XDR_DEPTH: u32 = 64;
@@ -34,14 +39,16 @@ const SUBMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Stellar is 7-decimal (10^7 base units per whole unit), including the USDC
 /// Stellar Asset Contract.
-pub(crate) const USDC_DECIMALS: u32 = 7;
+const USDC_DECIMALS: u32 = 7;
 /// Circle's USDC issuer on Stellar mainnet.
 const USDC_ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
-/// The network the frontend must sign against. Exposed for the prepare step.
-pub(crate) fn network_passphrase() -> &'static str {
-    MAINNET_PASSPHRASE
-}
+/// How long a prepared transfer stays signable, in ledgers (about 5s each).
+/// Slightly longer than the order's own 10-minute window.
+const AUTH_TTL_LEDGERS: u32 = 150;
+/// The fee payer is shared, so another transaction can take our sequence
+/// number between building and sending. That is a clean refusal: try again.
+pub(crate) const SUBMIT_ATTEMPTS: usize = 3;
 
 #[derive(Debug)]
 pub(crate) enum TransferError {
@@ -101,8 +108,6 @@ pub(crate) struct TransferRequest<'a> {
     pub destination: &'a str,
     /// Amount in USDC base units (10^7 per USDC).
     pub amount: i128,
-    /// The frontend-signed `SorobanAuthorizationEntry`, base64 XDR.
-    pub signed_auth_entry_xdr: &'a str,
 }
 
 /// Parse a decimal USDC string (e.g. "12.5") into 10^7 base units. Rejects a
@@ -136,7 +141,7 @@ pub(crate) fn usdc_base_units(amount: &str) -> Option<i128> {
 
 /// The USDC Stellar Asset Contract address, derived from the asset so it can't
 /// silently drift from a hardcoded string. Pinned by a unit test.
-pub(crate) fn usdc_contract() -> Result<ScAddress, TransferError> {
+fn usdc_contract() -> Result<ScAddress, TransferError> {
     let issuer: AccountId = USDC_ISSUER.parse().map_err(|_| TransferError::InvalidInput)?;
     let asset = Asset::CreditAlphanum4(AlphaNum4 {
         asset_code: AssetCode4(*b"USDC"),
@@ -218,13 +223,82 @@ fn rpc_error(error: RpcError) -> TransferError {
     TransferError::NetworkUnavailable
 }
 
+/// The challenge a stored authorization was prepared with.
+pub(crate) fn transfer_challenge(auth_entry_xdr: &str) -> Result<[u8; 32], TransferError> {
+    let entry =
+        SorobanAuthorizationEntry::from_xdr_base64(auth_entry_xdr, Limits::depth(XDR_DEPTH))
+            .map_err(|_| TransferError::InvalidInput)?;
+    passkey::challenge(&entry)
+}
+
 impl Mainnet {
-    /// Validate the frontend-signed transfer authorization, then sponsor and
-    /// submit it with the server fee payer. Returns the transaction hash.
-    pub(crate) async fn sponsor_and_submit_transfer(
+    /// Build the unsigned authorization for `request`. Returns it as base64 XDR
+    /// (to be stored with the order) and the challenge the passkey must sign.
+    pub(crate) async fn prepare_transfer(
         &self,
-        request: TransferRequest<'_>,
-    ) -> Result<String, TransferError> {
+        request: &TransferRequest<'_>,
+    ) -> Result<(String, [u8; 32]), TransferError> {
+        if self.fee_payer.is_none() {
+            return Err(TransferError::SigningUnavailable);
+        }
+        let wallet = parse_address(request.wallet_contract)?;
+        let destination = parse_address(request.destination)?;
+        let latest = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_latest_ledger())
+            .await
+            .map_err(|_| TransferError::NetworkUnavailable)?
+            .map_err(rpc_error)?;
+        let random = Uuid::new_v4().into_bytes();
+        let nonce = i64::from_be_bytes(random[8..].try_into().expect("eight bytes"));
+        let entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+                address: wallet.clone(),
+                nonce,
+                signature_expiration_ledger: latest.sequence + AUTH_TTL_LEDGERS,
+                signature: ScVal::Void,
+            }),
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: usdc_contract()?,
+                    function_name: transfer_symbol(),
+                    args: transfer_args(&wallet, &destination, request.amount)
+                        .to_vec()
+                        .try_into()
+                        .expect("three arguments"),
+                }),
+                sub_invocations: Default::default(),
+            },
+        };
+        let challenge = passkey::challenge(&entry)?;
+        let xdr = entry
+            .to_xdr_base64(Limits::depth(XDR_DEPTH))
+            .map_err(|_| TransferError::InvalidInput)?;
+        Ok((xdr, challenge))
+    }
+
+    /// The stored authorization with the user's passkey signature attached.
+    pub(crate) fn authorize_transfer(
+        &self,
+        auth_entry_xdr: &str,
+        passkey: &Passkey,
+        assertion: &Assertion<'_>,
+    ) -> Result<SorobanAuthorizationEntry, TransferError> {
+        let mut entry =
+            SorobanAuthorizationEntry::from_xdr_base64(auth_entry_xdr, Limits::depth(XDR_DEPTH))
+                .map_err(|_| TransferError::InvalidInput)?;
+        let (_, signer) = passkey_signer(passkey, &self.deployment.verifier_address)
+            .map_err(|_| TransferError::InvalidInput)?;
+        passkey::attach(&mut entry, signer, assertion)?;
+        Ok(entry)
+    }
+
+    /// Check a signed authorization against the order and simulate it, then
+    /// return the sponsored transaction and its hash. Nothing is sent, so every
+    /// error here means the funds did not move.
+    pub(crate) async fn sponsor_transfer(
+        &self,
+        request: &TransferRequest<'_>,
+        entry: SorobanAuthorizationEntry,
+    ) -> Result<(TransactionEnvelope, String), TransferError> {
         let fee_payer = self
             .fee_payer
             .as_ref()
@@ -246,11 +320,6 @@ impl Mainnet {
         let destination = parse_address(request.destination)?;
         let args = transfer_args(&wallet, &destination, request.amount);
 
-        let entry = SorobanAuthorizationEntry::from_xdr_base64(
-            request.signed_auth_entry_xdr,
-            Limits::depth(XDR_DEPTH),
-        )
-        .map_err(|_| TransferError::InvalidInput)?;
         verify_authorization(&entry, &usdc, &wallet, &args)?;
 
         let function = HostFunction::InvokeContract(InvokeContractArgs {
@@ -269,7 +338,7 @@ impl Mainnet {
             }),
         };
 
-        tokio::time::timeout(RPC_TIMEOUT + SUBMISSION_TIMEOUT, async {
+        tokio::time::timeout(RPC_TIMEOUT * 2, async {
             let account = self.rpc.get_account(source).await.map_err(rpc_error)?;
             let sequence = account
                 .seq_num
@@ -303,7 +372,16 @@ impl Mainnet {
                 .await
                 .map_err(rpc_error)?;
             if sim.error.is_some() || sim.restore_preamble.is_some() {
+                let detail: Vec<_> = sim
+                    .events
+                    .iter()
+                    .filter_map(|event| {
+                        DiagnosticEvent::from_xdr_base64(event, Limits::depth(XDR_DEPTH)).ok()
+                    })
+                    .map(|event| event.event.body)
+                    .collect();
                 tracing::warn!(error = ?sim.error, "offramp transfer simulation rejected");
+                tracing::debug!(?detail, "simulation events");
                 return Err(TransferError::Rejected);
             }
             let soroban_data = SorobanTransactionData::from_xdr_base64(
@@ -318,19 +396,65 @@ impl Mainnet {
                 .ok_or(TransferError::Rejected)?;
 
             let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
-            let submitted = self
-                .rpc
-                .send_transaction_polling(&signed)
-                .await
-                .map_err(rpc_error)?;
-            if submitted.status != "SUCCESS" {
-                tracing::warn!(status = %submitted.status, "offramp transfer did not land");
-                return Err(TransferError::NotConfirmed);
-            }
-            Ok(hash.to_string())
+            Ok((signed, hash.to_string()))
         })
         .await
         .map_err(|_| TransferError::NetworkUnavailable)?
+    }
+
+    /// Broadcast a sponsored transfer and wait for its result.
+    /// `Rejected` means the network refused it; any other error is unknown.
+    pub(crate) async fn broadcast(
+        &self,
+        transaction: &TransactionEnvelope,
+    ) -> Result<(), TransferError> {
+        let hash = match tokio::time::timeout(RPC_TIMEOUT, self.rpc.send_transaction(transaction))
+            .await
+            .map_err(|_| TransferError::NetworkUnavailable)?
+        {
+            Ok(hash) => hash,
+            // The client also uses this error for a dropped connection ("No
+            // status yet"), where the transaction may well have gone through.
+            Err(RpcError::TransactionSubmissionFailed(reason))
+                if !reason.starts_with("No status yet") =>
+            {
+                tracing::warn!(%reason, "transfer refused at submission");
+                return Err(TransferError::Rejected);
+            }
+            Err(error) => return Err(rpc_error(error)),
+        };
+        let result = tokio::time::timeout(
+            SUBMISSION_TIMEOUT,
+            self.rpc.get_transaction_polling(&hash, None),
+        )
+        .await
+        .map_err(|_| TransferError::NotConfirmed)?
+        .map_err(|error| match error {
+            RpcError::TransactionSubmissionFailed(_) => TransferError::Rejected,
+            _ => TransferError::NotConfirmed,
+        })?;
+        match result.status.as_str() {
+            "SUCCESS" => Ok(()),
+            "FAILED" => Err(TransferError::Rejected),
+            _ => Err(TransferError::NotConfirmed),
+        }
+    }
+
+    /// What became of a broadcast transfer: landed, failed, or not (yet) seen.
+    pub(crate) async fn transfer_outcome(
+        &self,
+        hash: &str,
+    ) -> Result<Option<bool>, TransferError> {
+        let hash: Hash = hash.parse().map_err(|_| TransferError::InvalidInput)?;
+        let result = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_transaction(&hash))
+            .await
+            .map_err(|_| TransferError::NetworkUnavailable)?
+            .map_err(rpc_error)?;
+        Ok(match result.status.as_str() {
+            "SUCCESS" => Some(true),
+            "FAILED" => Some(false),
+            _ => None,
+        })
     }
 
     /// Forward USDC from the treasury (our classic source account) to a user's

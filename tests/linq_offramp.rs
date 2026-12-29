@@ -503,24 +503,9 @@ async fn kyc_gates_offramp_and_webhooks_drive_status(pool: PgPool) {
         detail.get("deposit_tx_hash").is_some() && detail["deposit_tx_hash"].is_null(),
         "order exposes deposit_tx_hash, null before the send"
     );
-    let prep = post_json(
-        &app,
-        &format!("/offramp/orders/{order_id}/send/prepare"),
-        &cookie,
-        json!({}),
-    )
-    .await;
+    assert_eq!(detail["deposit_state"], "unsent");
+    let prep = post_json(&app, "/offramp/orders/prepare", &cookie, order_body()).await;
     assert_eq!(prep.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(json_body(prep).await["error"], "offramp_send_unavailable");
-    let send = post_json(
-        &app,
-        &format!("/offramp/orders/{order_id}/send"),
-        &cookie,
-        json!({"signed_auth_entry_xdr": "AAAA"}),
-    )
-    .await;
-    assert_eq!(send.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(json_body(send).await["error"], "offramp_send_unavailable");
 
     // 8. Poll fallback: a second order resolved via /refresh (stub says completed).
     let order2 = json_body(pay(&app, &cookie, &mut authenticator, order_body()).await).await;

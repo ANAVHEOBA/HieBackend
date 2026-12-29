@@ -83,11 +83,11 @@ pub(super) fn router(state: AuthState) -> Router {
             axum::routing::delete(offramp::delete_beneficiary),
         )
         .route("/offramp/orders/authorize", post(offramp::authorize))
+        .route("/offramp/orders/prepare", post(offramp::prepare_payment))
         .route("/offramp/orders", post(offramp::create).get(offramp::list))
         .route("/offramp/orders/{id}", get(offramp::get))
         .route("/offramp/orders/{id}/refresh", post(offramp::refresh))
         .route("/offramp/orders/{id}/receipt", get(offramp::receipt))
-        .route("/offramp/orders/{id}/send/prepare", post(offramp::prepare_send))
         .route("/offramp/orders/{id}/send", post(offramp::submit_send))
         .route("/onramp/quote", get(offramp::quote_onramp))
         .route(
