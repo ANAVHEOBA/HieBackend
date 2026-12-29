@@ -457,6 +457,25 @@ pub(super) async fn authorize(
         _ => {}
     }
 
+    // Linq publishes no payout floor, but the Nigerian NIP rail's is ₦100
+    // (OPay's own amount band starts there). Reject below it with a clear
+    // code now, instead of letting Linq bounce the order after the user has
+    // already completed the passkey ceremony. A cold rate cache skips the
+    // stablecoin-side check rather than blocking the order on a fetch.
+    const MIN_PAYOUT_NGN: f64 = 100.0;
+    let approx_ngn = match (req.amount_ngn, req.amount_stablecoin) {
+        (Some(ngn), _) => Some(ngn),
+        (_, Some(stable)) => rate_cache()
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|cached| stable * cached.rate),
+        _ => None,
+    };
+    if approx_ngn.is_some_and(|ngn| ngn < MIN_PAYOUT_NGN) {
+        return Err(AuthError::OfframpInvalidInput("amount_below_minimum"));
+    }
+
     // Resolve + verify the destination now, so the user signs for a concrete,
     // bank-confirmed payee.
     let destination = resolve_destination(&state.pool, user.user_id, &req).await?;
