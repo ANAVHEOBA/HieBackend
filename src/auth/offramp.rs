@@ -2000,12 +2000,18 @@ pub(super) async fn submit_send(
 // until these constants are retuned.
 const ONRAMP_FEE_FIXED_USDC: f64 = 0.054;
 const ONRAMP_FEE_PCT: f64 = 0.01;
+/// Linq FLOORS the naira bill to a whole number, so aiming at the exact target
+/// lands a hair under (e.g. ₦999.9998) and floors to target-1. Aim this much
+/// high so the bill lands in ~[target+0.48, target+0.52] and floors to target.
+const ONRAMP_TARGET_BUFFER_NGN: f64 = 0.5;
 
 /// The USDC amount to request so Linq's naira bill lands on ~`target_ngn`.
 /// Inverts `amountNgn = (stablecoin*(1+PCT) + FIXED_USDC) * rate`, rounded to
 /// 6dp. Returns 0 (the caller rejects it) when the target is below the fixed
 /// fee, which would otherwise ask Linq for a non-positive amount.
 fn stablecoin_for_target_ngn(target_ngn: f64, rate: f64) -> f64 {
+    // Aim half a naira high so Linq's floor lands on exactly `target_ngn`.
+    let target_ngn = target_ngn + ONRAMP_TARGET_BUFFER_NGN;
     let stablecoin = (target_ngn / rate - ONRAMP_FEE_FIXED_USDC) / (1.0 + ONRAMP_FEE_PCT);
     if !(stablecoin > 0.0 && stablecoin.is_finite()) {
         return 0.0;
