@@ -2073,19 +2073,43 @@ pub(super) struct SubmitSendRequest {
     credential: PublicKeyCredential,
 }
 
-/// The passkey that controls the user's wallet. Other passkeys on the account
-/// can sign in, but the wallet contract only knows this one.
-async fn wallet_passkey(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Passkey, AuthError> {
-    sqlx::query_scalar::<_, DbJson<Passkey>>(
-        "SELECT p.credential FROM stellar_wallets w
-         JOIN passkeys p ON p.user_id = w.user_id AND p.credential_id = w.credential_id
-         WHERE w.user_id = $1",
+/// Every passkey on the account. Since a wallet can now hold more than one
+/// on-chain signer (see /wallet/signers), any enrolled device can approve a
+/// payment — not just the original key. Enforce-mode simulation rejects a
+/// passkey that is not actually a signer, so offering all of them is safe.
+async fn user_passkeys(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Passkey>, AuthError> {
+    let passkeys: Vec<Passkey> = sqlx::query_scalar::<_, DbJson<Passkey>>(
+        "SELECT credential FROM passkeys WHERE user_id = $1",
     )
     .bind(user_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|DbJson(passkey)| passkey)
+    .collect();
+    if passkeys.is_empty() {
+        return Err(AuthError::PaymentAuthRequired);
+    }
+    Ok(passkeys)
+}
+
+/// The specific account passkey the browser signed with, found by the
+/// assertion's credential id. Used so the server attaches the signer that
+/// actually signed, whichever enrolled device it was.
+async fn user_passkey_by_cred(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    credential_id: &[u8],
+) -> Result<Passkey, AuthError> {
+    sqlx::query_scalar::<_, DbJson<Passkey>>(
+        "SELECT credential FROM passkeys WHERE user_id = $1 AND credential_id = $2",
+    )
+    .bind(user_id)
+    .bind(credential_id)
     .fetch_optional(pool)
     .await?
     .map(|DbJson(passkey)| passkey)
-    .ok_or(AuthError::WalletNotLinked)
+    .ok_or(AuthError::CredentialRejected)
 }
 
 async fn wallet_contract(pool: &sqlx::PgPool, user_id: Uuid) -> Result<String, AuthError> {
@@ -2138,7 +2162,7 @@ pub(super) async fn prepare_payment(
         .stellar
         .as_ref()
         .ok_or(AuthError::Transfer(TransferError::SigningUnavailable))?;
-    let passkey = wallet_passkey(&state.pool, user.user_id).await?;
+    let passkeys = user_passkeys(&state.pool, user.user_id).await?;
 
     let mut intent = build_intent(&state, user.user_id, &req).await?;
     // The smart wallet can only pay in USDC on Stellar.
@@ -2201,7 +2225,9 @@ pub(super) async fn prepare_payment(
             "rpId": rp_id,
             "timeout": REGISTRATION_TTL_SECONDS * 1000,
             "userVerification": "required",
-            "allowCredentials": [{ "type": "public-key", "id": BASE64_URL_SAFE_NO_PAD.encode(passkey.cred_id()) }],
+            "allowCredentials": passkeys.iter()
+                .map(|p| serde_json::json!({ "type": "public-key", "id": BASE64_URL_SAFE_NO_PAD.encode(p.cred_id()) }))
+                .collect::<Vec<_>>(),
         }),
     }))
 }
@@ -2275,7 +2301,9 @@ pub(super) async fn submit_send(
     .fetch_one(&state.pool)
     .await?
     .ok_or(AuthError::PaymentAuthInvalid)?;
-    let passkey = wallet_passkey(&state.pool, user_id).await?;
+    // Whichever enrolled device signed: attach that signer, not a fixed one.
+    let passkey =
+        user_passkey_by_cred(&state.pool, user_id, req.credential.raw_id.as_ref()).await?;
     let challenge = crate::stellar::transfer_challenge(&auth_xdr).map_err(AuthError::Transfer)?;
     check_assertion(&req.credential, &passkey, &challenge, &state.allowed_origin)?;
 
