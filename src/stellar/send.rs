@@ -32,10 +32,20 @@ use super::{
     wallet::passkey_signer,
 };
 
-const BASE_FEE: u32 = 100;
+/// The most we bid, in stroops (0.005 XLM), to get into a ledger. The network
+/// charges the going rate (usually 100-200), not the bid. Bidding the minimum
+/// leaves a payment waiting, then dropped, as soon as the network is busy.
+const INCLUSION_FEE: u32 = 50_000;
 const XDR_DEPTH: u32 = 64;
 const TX_TTL_SECONDS: i64 = 300;
 const SUBMISSION_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the network may still accept a wallet transfer. Short, so one that
+/// never lands is known to be dead quickly.
+const TRANSFER_TTL_SECONDS: i64 = 60;
+/// Ledgers close about every 5 seconds; look often so the answer is quick.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Offer the same transaction again this often until it lands.
+const RESEND_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Stellar is 7-decimal (10^7 base units per whole unit), including the USDC
 /// Stellar Asset Contract.
@@ -471,17 +481,11 @@ impl Mainnet {
         };
 
         tokio::time::timeout(RPC_TIMEOUT * 2, async {
-            let account = self.rpc.get_account(source).await.map_err(rpc_error)?;
-            let sequence = account
-                .seq_num
-                .0
-                .checked_add(1)
-                .ok_or(TransferError::NetworkUnavailable)?;
-            let expires_at = OffsetDateTime::now_utc().unix_timestamp() + TX_TTL_SECONDS;
+            let expires_at = OffsetDateTime::now_utc().unix_timestamp() + TRANSFER_TTL_SECONDS;
             let mut tx = Transaction {
                 source_account: MuxedAccount::Ed25519(source_key.clone()),
-                seq_num: SequenceNumber(sequence),
-                fee: BASE_FEE,
+                seq_num: SequenceNumber(0),
+                fee: INCLUSION_FEE,
                 cond: Preconditions::Time(TimeBounds {
                     min_time: TimePoint(0),
                     max_time: TimePoint(expires_at as u64),
@@ -498,11 +502,20 @@ impl Mainnet {
                 tx: tx.clone(),
                 signatures: Default::default(),
             });
-            let sim = self
-                .rpc
-                .simulate_transaction_envelope(&envelope, Some(AuthMode::Enforce))
-                .await
-                .map_err(rpc_error)?;
+            // Simulation ignores the sequence number, so both can run at once.
+            let (account, sim) = tokio::try_join!(
+                self.rpc.get_account(source),
+                self.rpc
+                    .simulate_transaction_envelope(&envelope, Some(AuthMode::Enforce)),
+            )
+            .map_err(rpc_error)?;
+            tx.seq_num = SequenceNumber(
+                account
+                    .seq_num
+                    .0
+                    .checked_add(1)
+                    .ok_or(TransferError::NetworkUnavailable)?,
+            );
             if sim.error.is_some() || sim.restore_preamble.is_some() {
                 let detail: Vec<_> = sim
                     .events
@@ -524,7 +537,7 @@ impl Mainnet {
             tx.ext = TransactionExt::V1(soroban_data);
             tx.fee = u32::try_from(sim.min_resource_fee)
                 .ok()
-                .and_then(|fee| fee.checked_add(BASE_FEE))
+                .and_then(|fee| fee.checked_add(INCLUSION_FEE))
                 .ok_or(TransferError::Rejected)?;
 
             let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
@@ -555,20 +568,36 @@ impl Mainnet {
             }
             Err(error) => return Err(rpc_error(error)),
         };
-        let result = tokio::time::timeout(
-            SUBMISSION_TIMEOUT,
-            self.rpc.get_transaction_polling(&hash, None),
-        )
+        // The client reports "try again later" as accepted, and a busy network
+        // can drop a transaction it did accept, so keep offering the same one.
+        // It has one hash and one sequence number: it can only land once.
+        let landed = tokio::time::timeout(SUBMISSION_TIMEOUT, async {
+            let mut offered = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                let seen = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_transaction(&hash)).await;
+                if let Ok(Ok(result)) = seen {
+                    match result.status.as_str() {
+                        "SUCCESS" => return true,
+                        "FAILED" => return false,
+                        _ => {}
+                    }
+                }
+                if offered.elapsed() >= RESEND_INTERVAL {
+                    offered = tokio::time::Instant::now();
+                    // A refusal here can just mean it already landed.
+                    let _ =
+                        tokio::time::timeout(RPC_TIMEOUT, self.rpc.send_transaction(transaction))
+                            .await;
+                }
+            }
+        })
         .await
-        .map_err(|_| TransferError::NotConfirmed)?
-        .map_err(|error| match error {
-            RpcError::TransactionSubmissionFailed(_) => TransferError::Rejected,
-            _ => TransferError::NotConfirmed,
-        })?;
-        match result.status.as_str() {
-            "SUCCESS" => Ok(()),
-            "FAILED" => Err(TransferError::Rejected),
-            _ => Err(TransferError::NotConfirmed),
+        .map_err(|_| TransferError::NotConfirmed)?;
+        if landed {
+            Ok(())
+        } else {
+            Err(TransferError::Rejected)
         }
     }
 
@@ -661,7 +690,7 @@ impl Mainnet {
             let mut tx = Transaction {
                 source_account: MuxedAccount::Ed25519(source_key.clone()),
                 seq_num: SequenceNumber(sequence),
-                fee: BASE_FEE,
+                fee: INCLUSION_FEE,
                 cond: Preconditions::Time(TimeBounds {
                     min_time: TimePoint(0),
                     max_time: TimePoint(expires_at as u64),
@@ -694,7 +723,7 @@ impl Mainnet {
             tx.ext = TransactionExt::V1(soroban_data);
             tx.fee = u32::try_from(sim.min_resource_fee)
                 .ok()
-                .and_then(|fee| fee.checked_add(BASE_FEE))
+                .and_then(|fee| fee.checked_add(INCLUSION_FEE))
                 .ok_or(TransferError::Rejected)?;
 
             let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
@@ -877,7 +906,7 @@ impl Mainnet {
             let mut tx = Transaction {
                 source_account: MuxedAccount::Ed25519(source_key.clone()),
                 seq_num: SequenceNumber(sequence),
-                fee: BASE_FEE,
+                fee: INCLUSION_FEE,
                 cond: Preconditions::Time(TimeBounds {
                     min_time: TimePoint(0),
                     max_time: TimePoint(expires_at as u64),
@@ -920,7 +949,7 @@ impl Mainnet {
             tx.ext = TransactionExt::V1(soroban_data);
             tx.fee = u32::try_from(sim.min_resource_fee)
                 .ok()
-                .and_then(|fee| fee.checked_add(BASE_FEE))
+                .and_then(|fee| fee.checked_add(INCLUSION_FEE))
                 .ok_or(TransferError::Rejected)?;
 
             let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
@@ -1054,7 +1083,7 @@ impl Mainnet {
             let mut tx = Transaction {
                 source_account: MuxedAccount::Ed25519(source_key.clone()),
                 seq_num: SequenceNumber(sequence),
-                fee: BASE_FEE,
+                fee: INCLUSION_FEE,
                 cond: Preconditions::Time(TimeBounds {
                     min_time: TimePoint(0),
                     max_time: TimePoint(expires_at as u64),
@@ -1094,7 +1123,7 @@ impl Mainnet {
             tx.ext = TransactionExt::V1(soroban_data);
             tx.fee = u32::try_from(sim.min_resource_fee)
                 .ok()
-                .and_then(|fee| fee.checked_add(BASE_FEE))
+                .and_then(|fee| fee.checked_add(INCLUSION_FEE))
                 .ok_or(TransferError::Rejected)?;
 
             let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
@@ -1145,7 +1174,7 @@ impl Mainnet {
             let tx = Transaction {
                 source_account: MuxedAccount::Ed25519(source_key.clone()),
                 seq_num: SequenceNumber(sequence),
-                fee: BASE_FEE,
+                fee: INCLUSION_FEE,
                 cond: Preconditions::Time(TimeBounds {
                     min_time: TimePoint(0),
                     max_time: TimePoint(expires_at as u64),

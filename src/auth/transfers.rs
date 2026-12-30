@@ -36,6 +36,9 @@ const MAX_CATEGORY_CHARS: usize = 40;
 /// Reviews a user may open in ten minutes.
 const MAX_UNSENT: i64 = 40;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+/// A payment usually lands within one or two ledgers. Past this, answer
+/// `sending` and let the app follow it instead of holding the screen.
+const ANSWER_WITHIN: Duration = Duration::from_secs(8);
 
 #[derive(Serialize, sqlx::FromRow)]
 pub(super) struct Person {
@@ -460,8 +463,11 @@ pub(super) async fn send(
                 }
             })
         };
-        // A panic leaves the claim in place for the reconciler.
-        task.await.unwrap_or(Ok(()))?;
+        // Running out of time only stops the waiting: the task carries on. A
+        // panic leaves the claim in place for the reconciler.
+        if let Ok(done) = tokio::time::timeout(ANSWER_WITHIN, task).await {
+            done.unwrap_or(Ok(()))?;
+        }
     }
     load(&state.pool, user_id, id).await.map(Json)
 }
@@ -514,10 +520,10 @@ async fn reconcile(state: &AuthState) -> Result<(), AuthError> {
     )
     .execute(&state.pool)
     .await?;
-    // `stale`: past the transaction's own 5-minute validity, so a transfer the
+    // `stale`: well past the transaction's own validity, so a transfer the
     // network has never seen can no longer land.
     let rows = sqlx::query_as::<_, (Uuid, Option<String>, bool)>(
-        "SELECT id, submitted_hash, claimed_at < now() - interval '10 minutes'
+        "SELECT id, submitted_hash, claimed_at < now() - interval '6 minutes'
          FROM hie_transfers
          WHERE claimed_at < now() - interval '90 seconds' AND tx_hash IS NULL
          ORDER BY claimed_at LIMIT 50",

@@ -20,16 +20,33 @@ impl AuthService {
         Self { pool, webauthn }
     }
 
+    /// What the device's passkey picker shows. Phones share passkeys between
+    /// browsers, so two accounts must not look the same.
+    async fn passkey_names(&self, user: Option<Uuid>) -> Result<(String, String), AuthError> {
+        let (email, tag): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
+                .bind(user)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or_default();
+        let tag = tag.map(|tag| format!("@{tag}"));
+        let name = email
+            .or_else(|| tag.clone())
+            .unwrap_or_else(|| "Hie account".to_owned());
+        Ok((name.clone(), tag.unwrap_or(name)))
+    }
+
     pub(super) async fn start_registration(
         &self,
         browser_id: Uuid,
         existing_user: Option<Uuid>,
     ) -> Result<RegistrationOptions, AuthError> {
+        let (name, label) = self.passkey_names(existing_user).await?;
         let registration_id = Uuid::new_v4();
         let user_id = existing_user.unwrap_or_else(Uuid::new_v4);
         let (mut options, state) = self
             .webauthn
-            .start_passkey_registration(user_id, "Hie account", "Hie account", None)
+            .start_passkey_registration(user_id, &name, &label, None)
             .map_err(AuthError::ChallengeGeneration)?;
         // COSE -7 is ES256, the P-256 algorithm supported by the Stellar verifier.
         options
@@ -126,10 +143,11 @@ impl AuthService {
             .map(|DbJson(passkey)| passkey.cred_id().clone())
             .collect();
 
+        let (name, label) = self.passkey_names(Some(user_id)).await?;
         let registration_id = Uuid::new_v4();
         let (mut options, state) = self
             .webauthn
-            .start_passkey_registration(user_id, "Hie account", "Hie account", Some(exclude))
+            .start_passkey_registration(user_id, &name, &label, Some(exclude))
             .map_err(AuthError::ChallengeGeneration)?;
         // COSE -7 is ES256 — keep every credential wallet-eligible.
         options

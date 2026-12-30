@@ -216,6 +216,8 @@ pub(super) async fn start(
         .add_scope(openidconnect::Scope::new("email".to_owned()))
         .add_scope(openidconnect::Scope::new("profile".to_owned()))
         .set_pkce_challenge(pkce)
+        // Always ask which Google account, never reuse the last one silently.
+        .add_prompt(openidconnect::core::CoreAuthPrompt::SelectAccount)
         .url();
     let browser = Uuid::new_v4();
     let state_hash = Sha256::digest(csrf.secret().as_bytes());
