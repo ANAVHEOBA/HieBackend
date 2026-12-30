@@ -40,7 +40,6 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Serialize, sqlx::FromRow)]
 pub(super) struct Person {
     tag: String,
-    name: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -70,7 +69,7 @@ pub(super) async fn recipient(
         return Err(AuthError::TransferInvalid("own_tag"));
     }
     sqlx::query_as(
-        "SELECT u.username AS tag, u.first_name AS name FROM users u
+        "SELECT u.username AS tag FROM users u
          JOIN stellar_wallets w ON w.user_id = u.id
          WHERE lower(u.username) = lower($1)",
     )
@@ -88,7 +87,6 @@ fn is_own_tag(own: Option<&str>, tag: &str) -> bool {
 #[derive(Serialize, sqlx::FromRow)]
 pub(super) struct Contact {
     tag: String,
-    name: Option<String>,
     /// Payments the user has sent them.
     sent_count: i64,
     last_at_unix: i64,
@@ -105,7 +103,7 @@ pub(super) async fn people(
         .await?
         .ok_or(AuthError::AppSessionRequired)?;
     let people = sqlx::query_as(
-        "SELECT u.username AS tag, u.first_name AS name,
+        "SELECT u.username AS tag,
                 count(*) FILTER (WHERE t.sender_id = $1) AS sent_count,
                 extract(epoch FROM max(t.sent_at))::bigint AS last_at_unix
          FROM hie_transfers t
@@ -136,7 +134,6 @@ struct TransferRow {
     id: Uuid,
     sent_by_me: bool,
     tag: Option<String>,
-    name: Option<String>,
     amount_units: i64,
     note: Option<String>,
     category: Option<String>,
@@ -152,7 +149,6 @@ pub(super) struct TransferView {
     state: SendState,
     /// The other person.
     tag: Option<String>,
-    name: Option<String>,
     amount_usdc: String,
     note: Option<String>,
     category: Option<String>,
@@ -171,7 +167,6 @@ impl From<TransferRow> for TransferView {
                 (None, false) => SendState::Unsent,
             },
             tag: row.tag,
-            name: row.name,
             amount_usdc: format_usdc(row.amount_units.into()),
             note: row.note,
             category: row.category,
@@ -186,7 +181,7 @@ impl From<TransferRow> for TransferView {
 macro_rules! visible_transfers {
     ($rest:literal) => {
         concat!(
-            "SELECT t.id, t.sender_id = $1 AS sent_by_me, u.username AS tag, u.first_name AS name,
+            "SELECT t.id, t.sender_id = $1 AS sent_by_me, u.username AS tag,
                     t.amount_units, t.note,
                     CASE WHEN t.sender_id = $1 THEN t.category END AS category,
                     t.tx_hash, t.claimed_at IS NOT NULL AS claimed,

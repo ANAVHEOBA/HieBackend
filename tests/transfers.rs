@@ -108,7 +108,7 @@ async fn a_tag_resolves_for_signed_in_users_only_and_never_to_yourself(pool: PgP
     assert_eq!(get(&app, None, "/transfers/recipients/bola_pay").await.0, StatusCode::UNAUTHORIZED);
     let (status, found) = get(&app, Some(&ada), "/transfers/recipients/@BOLA_pay").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(found, json!({ "tag": "bola_pay", "name": "Bola" }));
+    assert_eq!(found, json!({ "tag": "bola_pay" }), "the Google name stays private");
     // Exact only: part of a tag must not list people.
     assert_eq!(get(&app, Some(&ada), "/transfers/recipients/bola").await.0, StatusCode::NOT_FOUND);
     let (status, own) = get(&app, Some(&ada), "/transfers/recipients/ADA").await;
