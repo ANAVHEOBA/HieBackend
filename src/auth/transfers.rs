@@ -1,4 +1,5 @@
 //! Hie tag payments: USDC straight from one user's smart wallet to another's.
+//! Payments to wallets outside Hie (`crypto`) are stored and sent here too.
 //!
 //! Same shape as the bank rail (see `offramp::prepare_payment`): `prepare`
 //! stores the exact transfer while the sender reads the review, and one passkey
@@ -25,6 +26,7 @@ use super::{
         SendFailure, broadcast_approved, check_assertion, passkey_request, user_passkey_by_cred,
         user_passkeys,
     },
+    session::SignedInUser,
     wallet::format_usdc,
 };
 use crate::stellar::{TransferError, TransferRequest, usdc_base_units};
@@ -46,9 +48,10 @@ pub(super) struct Person {
 }
 
 #[derive(sqlx::FromRow)]
-struct Recipient {
-    id: Uuid,
-    wallet: String,
+pub(super) struct Recipient {
+    /// None for a wallet outside Hie.
+    pub(super) id: Option<Uuid>,
+    pub(super) wallet: String,
 }
 
 fn clean_tag(tag: &str) -> &str {
@@ -137,6 +140,7 @@ struct TransferRow {
     id: Uuid,
     sent_by_me: bool,
     tag: Option<String>,
+    address: Option<String>,
     amount_units: i64,
     note: Option<String>,
     category: Option<String>,
@@ -150,8 +154,10 @@ pub(super) struct TransferView {
     id: Uuid,
     direction: &'static str,
     state: SendState,
-    /// The other person.
+    /// The other person, when they are on Hie.
     tag: Option<String>,
+    /// The wallet paid, when it is outside Hie.
+    address: Option<String>,
     amount_usdc: String,
     note: Option<String>,
     category: Option<String>,
@@ -170,6 +176,7 @@ impl From<TransferRow> for TransferView {
                 (None, false) => SendState::Unsent,
             },
             tag: row.tag,
+            address: row.address,
             amount_usdc: format_usdc(row.amount_units.into()),
             note: row.note,
             category: row.category,
@@ -185,12 +192,13 @@ macro_rules! visible_transfers {
     ($rest:literal) => {
         concat!(
             "SELECT t.id, t.sender_id = $1 AS sent_by_me, u.username AS tag,
+                    CASE WHEN t.recipient_id IS NULL THEN t.recipient_wallet END AS address,
                     t.amount_units, t.note,
                     CASE WHEN t.sender_id = $1 THEN t.category END AS category,
                     t.tx_hash, t.claimed_at IS NOT NULL AS claimed,
                     extract(epoch FROM coalesce(t.sent_at, t.created_at))::bigint AS created_at_unix
              FROM hie_transfers t
-             JOIN users u ON u.id = CASE WHEN t.sender_id = $1 THEN t.recipient_id ELSE t.sender_id END
+             LEFT JOIN users u ON u.id = CASE WHEN t.sender_id = $1 THEN t.recipient_id ELSE t.sender_id END
              WHERE (t.sender_id = $1 OR (t.recipient_id = $1 AND t.tx_hash IS NOT NULL)) ",
             $rest
         )
@@ -243,11 +251,24 @@ pub(super) async fn get(
 #[derive(Deserialize)]
 pub(super) struct PrepareRequest {
     tag: String,
+    #[serde(flatten)]
+    details: TransferDetails,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TransferDetails {
     /// Decimal USDC, as typed: "12.5".
     amount_usdc: String,
     #[serde(default)]
     note: Option<String>,
     #[serde(default)]
+    category: Option<String>,
+}
+
+pub(super) struct CheckedDetails {
+    units: i128,
+    stored_units: i64,
+    note: Option<String>,
     category: Option<String>,
 }
 
@@ -271,6 +292,22 @@ fn optional_text(
     Ok(value)
 }
 
+impl TransferDetails {
+    /// Refuse what can't be paid before asking the network anything.
+    pub(super) fn check(self) -> Result<CheckedDetails, AuthError> {
+        let units = usdc_base_units(&self.amount_usdc)
+            .filter(|units| *units >= MIN_UNITS)
+            .ok_or(AuthError::TransferInvalid("amount_too_small"))?;
+        Ok(CheckedDetails {
+            units,
+            stored_units: i64::try_from(units)
+                .map_err(|_| AuthError::TransferInvalid("insufficient_balance"))?,
+            note: optional_text(self.note, MAX_NOTE_CHARS, "note_too_long")?,
+            category: optional_text(self.category, MAX_CATEGORY_CHARS, "category_too_long")?,
+        })
+    }
+}
+
 /// POST /transfers/prepare — the exact transfer for the user to approve. No
 /// money moves here.
 pub(super) async fn prepare(
@@ -284,14 +321,7 @@ pub(super) async fn prepare(
         .signed_in_user(&cookies)
         .await?
         .ok_or(AuthError::AppSessionRequired)?;
-
-    let units = usdc_base_units(&input.amount_usdc)
-        .filter(|units| *units >= MIN_UNITS)
-        .ok_or(AuthError::TransferInvalid("amount_too_small"))?;
-    let stored_units =
-        i64::try_from(units).map_err(|_| AuthError::TransferInvalid("insufficient_balance"))?;
-    let note = optional_text(input.note, MAX_NOTE_CHARS, "note_too_long")?;
-    let category = optional_text(input.category, MAX_CATEGORY_CHARS, "category_too_long")?;
+    let details = input.details.check()?;
     let tag = clean_tag(&input.tag);
     if is_own_tag(user.username.as_deref(), tag) {
         return Err(AuthError::TransferInvalid("own_tag"));
@@ -305,9 +335,20 @@ pub(super) async fn prepare(
     .fetch_optional(&state.pool)
     .await?
     .ok_or(AuthError::UsernameNotFound)?;
-    if to.id == user.user_id {
+    if to.id == Some(user.user_id) {
         return Err(AuthError::TransferInvalid("own_tag"));
     }
+    prepare_to(&state, user, to, details).await.map(Json)
+}
+
+/// Store the exact transfer to `to` and the request that approves it.
+pub(super) async fn prepare_to(
+    state: &AuthState,
+    user: SignedInUser,
+    to: Recipient,
+    details: CheckedDetails,
+) -> Result<PreparedTransfer, AuthError> {
+    let CheckedDetails { units, stored_units, note, category } = details;
     let wallet = user.wallet_contract.ok_or(AuthError::WalletNotLinked)?;
 
     let unsent: i64 = sqlx::query_scalar(
@@ -361,10 +402,10 @@ pub(super) async fn prepare(
     .execute(&state.pool)
     .await?;
 
-    Ok(Json(PreparedTransfer {
+    Ok(PreparedTransfer {
         transfer: load(&state.pool, user.user_id, id).await?,
-        public_key: passkey_request(&state, &passkeys, &challenge),
-    }))
+        public_key: passkey_request(state, &passkeys, &challenge),
+    })
 }
 
 #[derive(Deserialize)]

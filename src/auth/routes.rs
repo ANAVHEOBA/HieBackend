@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::{
     pin,
     controller::{self, AuthState},
-    deposits, google, linq, offramp, passkey_login, reconfig, session, transfers, username, wallet,
+    crypto, deposits, google, linq, offramp, passkey_login, reconfig, session, transfers, username, wallet,
     wallet_access,
 };
 
@@ -114,6 +114,18 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/transfers/recipients/{tag}", get(transfers::recipient))
         .route("/transfers/{id}", get(transfers::get))
         .route("/transfers/{id}/send", post(transfers::send))
+        .route("/crypto/recipients/{address}", get(crypto::recipient))
+        .route("/crypto/intents", post(crypto::create_intent))
+        .route("/crypto/intents/{id}", get(transfers::get))
+        .route("/crypto/intents/{id}/send", post(transfers::send))
+        .route(
+            "/crypto/saved-addresses",
+            get(crypto::list_saved).post(crypto::save),
+        )
+        .route(
+            "/crypto/saved-addresses/{id}",
+            axum::routing::delete(crypto::delete_saved),
+        )
         .route("/wallet/addresses", get(deposits::addresses))
         .route("/wallet/deposits", get(deposits::list))
         .route("/wallet/balance", get(wallet::balance))

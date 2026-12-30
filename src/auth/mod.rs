@@ -1,5 +1,6 @@
 mod controller;
 mod crud;
+mod crypto;
 mod deposits;
 mod error;
 mod google;

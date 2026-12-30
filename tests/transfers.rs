@@ -212,3 +212,96 @@ async fn only_the_sender_can_approve_and_only_in_time(pool: PgPool) {
     let (status, answer) = call(&app, Some(&ada), approve(sending), Some(credential)).await;
     assert_eq!((status, &answer["state"]), (StatusCode::OK, &json!("sending")));
 }
+
+/// A made-up but valid `C…` address.
+fn contract(seed: u8) -> String {
+    stellar_xdr::ContractId(stellar_xdr::Hash([seed; 32])).to_string()
+}
+
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn an_address_is_checked_before_it_can_be_paid(pool: PgPool) {
+    let app = app(&pool);
+    let ada = user(&pool, "ada", "Ada").await;
+    let bola = user(&pool, "bola", "Bola").await;
+    for (who, seed) in [(&ada, 1), (&bola, 2)] {
+        sqlx::query("UPDATE stellar_wallets SET contract_address = $2 WHERE user_id = $1")
+            .bind(who.id)
+            .bind(contract(seed))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let path = |address: &str| format!("/crypto/recipients/{address}");
+    let theirs = contract(2);
+
+    assert_eq!(get(&app, None, &path(&theirs)).await.0, StatusCode::UNAUTHORIZED);
+    let (status, found) = get(&app, Some(&ada), &path(&theirs)).await;
+    assert_eq!((status, found), (StatusCode::OK, json!({ "address": theirs, "tag": "bola" })));
+
+    // One wrong letter.
+    let swapped = if theirs.ends_with('A') { 'B' } else { 'A' };
+    let typo = format!("{}{swapped}", &theirs[..55]);
+    for (address, code) in [
+        (typo.as_str(), "address_invalid"),
+        ("hello", "address_invalid"),
+        ("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "address_not_stellar"),
+        ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "address_not_stellar"),
+        (contract(1).as_str(), "address_own"),
+    ] {
+        let (status, answer) = get(&app, Some(&ada), &path(address)).await;
+        assert_eq!((status, &answer["error"]), (StatusCode::BAD_REQUEST, &json!(code)), "{address}");
+        let body = json!({ "address": address, "amount_usdc": "1" });
+        let (_, answer) = call(&app, Some(&ada), Request::post("/crypto/intents"), Some(body)).await;
+        assert_eq!(answer["error"], code, "paying it is refused too: {address}");
+    }
+    let body = json!({ "address": theirs, "amount_usdc": "0.001" });
+    let (_, answer) = call(&app, Some(&ada), Request::post("/crypto/intents"), Some(body)).await;
+    assert_eq!(answer["error"], "amount_too_small");
+}
+
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn a_wallet_payment_shows_its_address_to_the_sender_only(pool: PgPool) {
+    let app = app(&pool);
+    let ada = user(&pool, "ada", "Ada").await;
+    let bola = user(&pool, "bola", "Bola").await;
+    let sent = payment(&pool, &ada, &bola, "sent", "1 hour").await;
+    sqlx::query("UPDATE hie_transfers SET recipient_id = NULL, recipient_wallet = 'GOUTSIDE' WHERE id = $1")
+        .bind(sent)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (_, mine) = get(&app, Some(&ada), "/transfers").await;
+    assert_eq!((&mine[0]["address"], &mine[0]["tag"]), (&json!("GOUTSIDE"), &Value::Null));
+    assert_eq!(get(&app, Some(&ada), &format!("/crypto/intents/{sent}")).await.1["state"], "sent");
+    assert_eq!(get(&app, Some(&ada), "/transfers/people").await.1, json!([]), "a wallet is not a person");
+    assert_eq!(get(&app, Some(&bola), "/transfers").await.1, json!([]));
+}
+
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn saved_addresses_are_private_and_renamed_not_repeated(pool: PgPool) {
+    let app = app(&pool);
+    let ada = user(&pool, "ada", "Ada").await;
+    let bola = user(&pool, "bola", "Bola").await;
+    let save = |address: String, label: &str| (Request::post("/crypto/saved-addresses"), json!({ "address": address, "label": label }));
+
+    let (request, body) = save(contract(3), "  My LOBSTR ");
+    let (status, saved) = call(&app, Some(&ada), request, Some(body)).await;
+    assert_eq!((status, &saved["label"]), (StatusCode::OK, &json!("My LOBSTR")));
+    let (request, body) = save(contract(3), "Savings");
+    call(&app, Some(&ada), request, Some(body)).await;
+    for (address, label, code) in [("GNOPE".to_owned(), "x", "address_invalid"), (contract(4), " ", "label_invalid")] {
+        let (request, body) = save(address, label);
+        assert_eq!(call(&app, Some(&ada), request, Some(body)).await.1["error"], code);
+    }
+
+    let (_, list) = get(&app, Some(&ada), "/crypto/saved-addresses").await;
+    assert_eq!(list, json!([{ "id": saved["id"], "address": contract(3), "label": "Savings" }]));
+    assert_eq!(get(&app, Some(&bola), "/crypto/saved-addresses").await.1, json!([]));
+
+    let path = format!("/crypto/saved-addresses/{}", saved["id"].as_str().unwrap());
+    call(&app, Some(&bola), Request::delete(&path), None).await;
+    assert_eq!(get(&app, Some(&ada), "/crypto/saved-addresses").await.1.as_array().unwrap().len(), 1);
+    assert_eq!(call(&app, Some(&ada), Request::delete(&path), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(get(&app, Some(&ada), "/crypto/saved-addresses").await.1, json!([]));
+}

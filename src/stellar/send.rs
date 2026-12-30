@@ -12,14 +12,17 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use stellar_rpc_client::{AuthMode, Error as RpcError};
 use stellar_xdr::{
-    AccountId, AlphaNum4, Asset, AssetCode4, ContractDataDurability, ContractId,
+    AccountId, AlphaNum4, Asset, AssetCode4, ContractDataDurability, ContractExecutable,
+    ContractId,
     ContractIdPreimage, DiagnosticEvent, Hash, HashIdPreimage, HashIdPreimageContractId, HostFunction, Int128Parts,
-    InvokeContractArgs, InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyContractData,
+    InvokeContractArgs, InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyAccount,
+    LedgerKeyContractData, LedgerKeyData, LedgerKeyTrustLine,
     Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ReadXdr,
     ScAddress, ScMap, ScString, ScSymbol, ScVal, SequenceNumber, SorobanAuthorizationEntry,
     SorobanAuthorizedFunction, SorobanAddressCredentials, SorobanAuthorizedInvocation,
-    SorobanCredentials, SorobanTransactionData, TimeBounds, TimePoint,
-    Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, VecM, WriteXdr,
+    SorobanCredentials, SorobanTransactionData, String64, TimeBounds,
+    TimePoint, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope,
+    TrustLineAsset, TrustLineFlags, VecM, WriteXdr,
 };
 use time::OffsetDateTime;
 
@@ -175,6 +178,25 @@ fn parse_address(value: &str) -> Result<ScAddress, TransferError> {
         return Ok(ScAddress::Account(account));
     }
     Err(TransferError::InvalidInput)
+}
+
+/// Whether this is a wallet (`G…`) or contract (`C…`) address, checksum and all.
+pub(crate) fn is_address(value: &str) -> bool {
+    parse_address(value).is_ok()
+}
+
+/// Can an address be sent USDC?
+#[derive(Debug, PartialEq)]
+pub(crate) enum RecipientCheck {
+    Ready,
+    /// Nothing exists at the address yet.
+    NotActive,
+    /// The account hasn't turned USDC on, or Circle has blocked it.
+    NoUsdc,
+    /// The owner (an exchange) needs a memo, which we can't attach.
+    NeedsMemo,
+    /// A token contract, not somewhere money can be spent from.
+    NotAWallet,
 }
 
 fn i128_scval(amount: i128) -> ScVal {
@@ -770,6 +792,73 @@ impl Mainnet {
         .map_err(|_| TransferError::NetworkUnavailable)?
     }
 
+    /// Whether USDC sent to `address` would arrive somewhere it can be used.
+    pub(crate) async fn check_recipient(
+        &self,
+        address: &str,
+    ) -> Result<RecipientCheck, TransferError> {
+        let target = parse_address(address)?;
+        let keys = match &target {
+            ScAddress::Account(account) => vec![
+                LedgerKey::Account(LedgerKeyAccount { account_id: account.clone() }),
+                LedgerKey::Trustline(LedgerKeyTrustLine {
+                    account_id: account.clone(),
+                    asset: TrustLineAsset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4(*b"USDC"),
+                        issuer: USDC_ISSUER.parse().map_err(|_| TransferError::InvalidInput)?,
+                    }),
+                }),
+                // SEP-29: how exchanges say a payment needs a memo.
+                LedgerKey::Data(LedgerKeyData {
+                    account_id: account.clone(),
+                    data_name: String64(
+                        "config.memo_required"
+                            .try_into()
+                            .map_err(|_| TransferError::InvalidInput)?,
+                    ),
+                }),
+            ],
+            ScAddress::Contract(_) => vec![LedgerKey::ContractData(LedgerKeyContractData {
+                contract: target.clone(),
+                key: ScVal::LedgerKeyContractInstance,
+                durability: ContractDataDurability::Persistent,
+            })],
+            _ => return Err(TransferError::InvalidInput),
+        };
+        let ledger = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_full_ledger_entries(&keys))
+            .await
+            .map_err(|_| TransferError::NetworkUnavailable)?
+            .map_err(|_| TransferError::NetworkUnavailable)?;
+
+        let (mut exists, mut usdc, mut memo) = (false, false, false);
+        for entry in &ledger.entries {
+            match &entry.val {
+                LedgerEntryData::Account(_) => exists = true,
+                LedgerEntryData::Trustline(line) => {
+                    usdc = line.flags & (TrustLineFlags::AuthorizedFlag as u32) != 0;
+                }
+                LedgerEntryData::Data(_) => memo = true,
+                LedgerEntryData::ContractData(data) => {
+                    return Ok(match &data.val {
+                        ScVal::ContractInstance(instance)
+                            if matches!(instance.executable, ContractExecutable::Wasm(_)) =>
+                        {
+                            RecipientCheck::Ready
+                        }
+                        _ => RecipientCheck::NotAWallet,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(match (exists, memo, usdc) {
+            (false, ..) => RecipientCheck::NotActive,
+            (_, true, _) => RecipientCheck::NeedsMemo,
+            (_, _, false) => RecipientCheck::NoUsdc,
+            _ => RecipientCheck::Ready,
+        })
+    }
+
     /// USDC balance of a smart wallet (C… address) in 7-decimal base units,
     /// read straight from the SAC's `Balance` ledger entry — no transaction,
     /// no simulation. A missing entry means the wallet has never held USDC:
@@ -1355,6 +1444,31 @@ mod tests {
     use stellar_xdr::{
         SorobanAddressCredentials, SorobanAuthorizedInvocation, VecM,
     };
+
+    #[tokio::test]
+    #[ignore = "reads live mainnet accounts"]
+    async fn only_addresses_that_can_use_usdc_are_ready() {
+        let mainnet = Mainnet::new(super::super::DEFAULT_MAINNET_RPC_URL).unwrap();
+        let unused = AccountId(PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256([7; 32]))).to_string();
+        let usdc = ContractId(match usdc_contract().unwrap() {
+            ScAddress::Contract(id) => id.0,
+            _ => unreachable!(),
+        })
+        .to_string();
+        let mut cases = vec![
+            (unused, RecipientCheck::NotActive),
+            // Sending USDC back to its issuer would destroy it.
+            (USDC_ISSUER.to_owned(), RecipientCheck::NoUsdc),
+            (usdc, RecipientCheck::NotAWallet),
+            (super::super::FORWARDER.to_owned(), RecipientCheck::Ready),
+        ];
+        if let Ok(ours) = std::env::var("HIE_STELLAR_SOURCE_ACCOUNT") {
+            cases.push((ours, RecipientCheck::Ready));
+        }
+        for (address, expected) in cases {
+            assert_eq!(mainnet.check_recipient(&address).await.unwrap(), expected, "{address}");
+        }
+    }
 
     #[tokio::test]
     #[ignore = "asks live mainnet servers about a payment that landed"]
