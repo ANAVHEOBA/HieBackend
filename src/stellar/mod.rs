@@ -32,10 +32,17 @@ use deployment::{ACCOUNT_WASM_HASH, Deployment, WEBAUTHN_VERIFIER_ADDRESS};
 pub const DEFAULT_MAINNET_RPC_URL: &str = "https://mainnet.sorobanrpc.com";
 const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
+/// Public servers that also carry and watch our payments. Each sees a new
+/// ledger at a slightly different moment, so the first to answer wins.
+const MIRROR_RPC_URLS: [&str; 2] = [
+    "https://soroban-rpc.mainnet.stellar.gateway.fm",
+    "https://rpc.lightsail.network",
+];
 
 #[derive(Clone)]
 pub(crate) struct Mainnet {
     rpc: Client,
+    mirrors: Vec<Client>,
     deployment: Deployment,
     pub(crate) source_account: Option<String>,
     fee_payer: Option<Arc<signer::FeePayer>>,
@@ -114,6 +121,10 @@ impl Mainnet {
         };
         Ok(Self {
             rpc: Client::new(url.as_str()).context("could not configure Stellar RPC client")?,
+            mirrors: MIRROR_RPC_URLS
+                .iter()
+                .map(|url| Client::new(url).context("could not configure Stellar mirror"))
+                .collect::<anyhow::Result<_>>()?,
             deployment: Deployment::mainnet()?,
             source_account,
             fee_payer,

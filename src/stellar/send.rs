@@ -43,7 +43,7 @@ const SUBMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// never lands is known to be dead quickly.
 const TRANSFER_TTL_SECONDS: i64 = 60;
 /// Ledgers close about every 5 seconds; look often so the answer is quick.
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// Offer the same transaction again this often until it lands.
 const RESEND_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -373,6 +373,44 @@ pub(crate) fn transfer_challenge(auth_entry_xdr: &str) -> Result<[u8; 32], Trans
     passkey::challenge(&entry)
 }
 
+/// Follow one transaction on one server until it lands (true) or fails (false).
+///
+/// The client reports "try again later" as accepted, and a busy network can
+/// drop a transaction it did accept, so keep offering the same one. It has one
+/// hash and one sequence number: it can only land once.
+async fn watch(
+    rpc: stellar_rpc_client::Client,
+    hash: Hash,
+    transaction: TransactionEnvelope,
+    mirror: bool,
+) -> bool {
+    let offer = || async {
+        // A refusal here can just mean it already landed.
+        let _ = tokio::time::timeout(RPC_TIMEOUT, rpc.send_transaction(&transaction)).await;
+    };
+    if mirror {
+        offer().await;
+    }
+    let mut offered = tokio::time::Instant::now();
+    loop {
+        let seen = tokio::time::timeout(RPC_TIMEOUT, rpc.get_transaction(&hash)).await;
+        if let Ok(Ok(result)) = seen {
+            match result.status.as_str() {
+                "SUCCESS" => return true,
+                // A failure lets the user pay again, so only our own server's
+                // word counts for that.
+                "FAILED" if !mirror => return false,
+                _ => {}
+            }
+        }
+        if offered.elapsed() >= RESEND_INTERVAL {
+            offered = tokio::time::Instant::now();
+            offer().await;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 impl Mainnet {
     /// Build the unsigned authorization for `request`. Returns it as base64 XDR
     /// (to be stored with the order) and the challenge the passkey must sign.
@@ -568,36 +606,26 @@ impl Mainnet {
             }
             Err(error) => return Err(rpc_error(error)),
         };
-        // The client reports "try again later" as accepted, and a busy network
-        // can drop a transaction it did accept, so keep offering the same one.
-        // It has one hash and one sequence number: it can only land once.
+        // Only now that our own server has taken it: if it had refused, the
+        // caller would build another, and this one must not be out there.
+        let mut watchers = tokio::task::JoinSet::new();
+        for mirror in &self.mirrors {
+            watchers.spawn(watch(mirror.clone(), hash.clone(), transaction.clone(), true));
+        }
+        watchers.spawn(watch(self.rpc.clone(), hash, transaction.clone(), false));
         let landed = tokio::time::timeout(SUBMISSION_TIMEOUT, async {
-            let mut offered = tokio::time::Instant::now();
-            loop {
-                tokio::time::sleep(POLL_INTERVAL).await;
-                let seen = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_transaction(&hash)).await;
-                if let Ok(Ok(result)) = seen {
-                    match result.status.as_str() {
-                        "SUCCESS" => return true,
-                        "FAILED" => return false,
-                        _ => {}
-                    }
-                }
-                if offered.elapsed() >= RESEND_INTERVAL {
-                    offered = tokio::time::Instant::now();
-                    // A refusal here can just mean it already landed.
-                    let _ =
-                        tokio::time::timeout(RPC_TIMEOUT, self.rpc.send_transaction(transaction))
-                            .await;
+            while let Some(answer) = watchers.join_next().await {
+                if let Ok(landed) = answer {
+                    return Some(landed);
                 }
             }
+            None
         })
-        .await
-        .map_err(|_| TransferError::NotConfirmed)?;
-        if landed {
-            Ok(())
-        } else {
-            Err(TransferError::Rejected)
+        .await;
+        match landed {
+            Ok(Some(true)) => Ok(()),
+            Ok(Some(false)) => Err(TransferError::Rejected),
+            Ok(None) | Err(_) => Err(TransferError::NotConfirmed),
         }
     }
 
@@ -1327,6 +1355,32 @@ mod tests {
     use stellar_xdr::{
         SorobanAddressCredentials, SorobanAuthorizedInvocation, VecM,
     };
+
+    #[tokio::test]
+    #[ignore = "asks live mainnet servers about a payment that landed"]
+    async fn every_server_recognises_a_landed_payment() {
+        let mainnet = Mainnet::new(super::super::DEFAULT_MAINNET_RPC_URL).unwrap();
+        let hash: Hash = "ada72cb2ec57b68efc0a86b2edfaeb0d8187eab1b82d6ffe44c381687cff6c99"
+            .parse()
+            .unwrap();
+        // Unsigned and empty, so no server can accept it.
+        let empty = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: Transaction {
+                source_account: MuxedAccount::Ed25519(Default::default()),
+                seq_num: SequenceNumber(0),
+                fee: 0,
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: Default::default(),
+                ext: TransactionExt::V0,
+            },
+            signatures: Default::default(),
+        });
+        for rpc in mainnet.mirrors.iter().chain([&mainnet.rpc]) {
+            let seen = watch(rpc.clone(), hash.clone(), empty.clone(), true);
+            assert!(tokio::time::timeout(RPC_TIMEOUT * 2, seen).await.unwrap());
+        }
+    }
 
     #[tokio::test]
     #[ignore = "reads a live mainnet USDC balance over RPC"]
