@@ -14,7 +14,7 @@ use stellar_xdr::{
 use time::OffsetDateTime;
 use webauthn_rs::prelude::{COSEAlgorithm, COSEKeyType, ECDSACurve, Passkey};
 
-use super::{MAINNET_PASSPHRASE, Mainnet, RPC_TIMEOUT, deployment::live_entry};
+use super::{Mainnet, RPC_TIMEOUT, deployment::live_entry};
 
 const BASE_FEE: u32 = 100;
 const XDR_DEPTH: u32 = 64;
@@ -115,7 +115,7 @@ impl Mainnet {
                         })
                 },
             )?;
-            if network.passphrase != MAINNET_PASSPHRASE {
+            if network.passphrase != super::network().passphrase {
                 return Err(WalletError::NetworkUnavailable);
             }
             self.deployment
@@ -205,7 +205,7 @@ impl Mainnet {
                 .to_xdr_base64(Limits::depth(XDR_DEPTH))
                 .map_err(|_| WalletError::SimulationFailed)?;
             Ok(PreparedWallet {
-                network_passphrase: MAINNET_PASSPHRASE,
+                network_passphrase: super::network().passphrase,
                 unsigned_transaction_xdr,
                 fee_stroops: fee,
             })
@@ -267,7 +267,7 @@ impl Mainnet {
             let (network, transaction) =
                 tokio::try_join!(self.rpc.get_network(), self.rpc.get_transaction(&hash))
                     .map_err(rpc_error)?;
-            if network.passphrase != MAINNET_PASSPHRASE {
+            if network.passphrase != super::network().passphrase {
                 return Err(WalletError::NetworkUnavailable);
             }
             match transaction.status.as_str() {
@@ -413,7 +413,7 @@ fn verify_birth(
 
 fn contract_id(preimage: &ContractIdPreimage) -> Result<ContractId, WalletError> {
     let preimage = HashIdPreimage::ContractId(HashIdPreimageContractId {
-        network_id: Hash(Sha256::digest(MAINNET_PASSPHRASE.as_bytes()).into()),
+        network_id: Hash(Sha256::digest(super::network().passphrase.as_bytes()).into()),
         contract_id_preimage: preimage.clone(),
     });
     let xdr = preimage
@@ -484,7 +484,7 @@ fn field<'a>(map: Option<&'a ScMap>, key: &ScVal) -> Option<&'a ScVal> {
         .map(|entry| &entry.val)
 }
 
-fn map_field<'a>(value: &'a ScVal, key: &str) -> Option<&'a ScVal> {
+pub(super) fn map_field<'a>(value: &'a ScVal, key: &str) -> Option<&'a ScVal> {
     match value {
         ScVal::Map(map) => field(map.as_ref(), &symbol(key)),
         _ => None,

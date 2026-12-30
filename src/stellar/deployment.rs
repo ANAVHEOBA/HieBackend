@@ -9,8 +9,6 @@ use stellar_xdr::{
 // Pinned to the Smart Account Kit's stellar-accounts v0.8.0 mainnet manifest.
 pub(super) const ACCOUNT_WASM_HASH: &str =
     "c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1";
-pub(super) const WEBAUTHN_VERIFIER_ADDRESS: &str =
-    "CB7HENHJ7NF34I5FFXQK7D5I3WWQRGB5O5XO77D3NXMT7LM7LOKRQ5YR";
 const WEBAUTHN_VERIFIER_WASM_HASH: &str =
     "e63a030d0f1a1481e36059a4837c433083b33e704c1f9625b7314795b6d72b76";
 
@@ -30,7 +28,8 @@ impl Deployment {
         let verifier_hash: Hash = WEBAUTHN_VERIFIER_WASM_HASH
             .parse()
             .context("invalid verifier WASM hash")?;
-        let verifier_id: ContractId = WEBAUTHN_VERIFIER_ADDRESS
+        let verifier_id: ContractId = super::network()
+            .webauthn_verifier
             .parse()
             .context("invalid verifier contract address")?;
         let verifier_address = ScAddress::Contract(verifier_id);

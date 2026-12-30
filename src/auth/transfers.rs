@@ -30,7 +30,9 @@ use super::{
     session::SignedInUser,
     wallet::format_usdc,
 };
-use crate::stellar::{TransferError, TransferRequest, usdc_base_units};
+use crate::stellar::{
+    OWNER_RULE, TransferError, TransferRequest, rule_challenge, usdc_base_units,
+};
 
 /// One cent. Less than this rounds to nothing on screen.
 const MIN_UNITS: i128 = 100_000;
@@ -58,7 +60,7 @@ pub(super) struct Recipient {
     pub(super) memo_type: Option<String>,
 }
 
-fn clean_tag(tag: &str) -> &str {
+pub(super) fn clean_tag(tag: &str) -> &str {
     let tag = tag.trim();
     tag.strip_prefix('@').unwrap_or(tag)
 }
@@ -149,6 +151,7 @@ struct TransferRow {
     address: Option<String>,
     memo: Option<String>,
     returned: bool,
+    family: bool,
     amount_units: i64,
     note: Option<String>,
     category: Option<String>,
@@ -171,6 +174,8 @@ pub(super) struct TransferView {
     note: Option<String>,
     category: Option<String>,
     tx_hash: Option<String>,
+    /// Taken by a family member rather than sent by the wallet's owner.
+    family: bool,
     created_at_unix: i64,
 }
 
@@ -192,13 +197,14 @@ impl From<TransferRow> for TransferView {
             note: row.note,
             category: row.category,
             tx_hash: row.tx_hash,
+            family: row.family,
             created_at_unix: row.created_at_unix,
         }
     }
 }
 
-/// `$1` is the reader. A recipient sees a payment only once it has landed, and
-/// never the sender's category.
+/// `$1` is the reader. A recipient sees a payment only once it has landed
+/// (unless they are the one taking it), and never the sender's category.
 macro_rules! visible_transfers {
     ($rest:literal) => {
         concat!(
@@ -206,19 +212,19 @@ macro_rules! visible_transfers {
                     CASE WHEN t.recipient_id IS NULL THEN t.recipient_wallet END AS address,
                     t.amount_units, t.note,
                     CASE WHEN t.sender_id = $1 THEN t.category END AS category,
-                    t.memo, t.refunding AS returned,
+                    t.memo, t.refunding AS returned, t.family_id IS NOT NULL AS family,
                     CASE WHEN t.via_wallet IS NULL THEN t.tx_hash ELSE t.forward_hash END AS tx_hash,
                     t.claimed_at IS NOT NULL AS claimed,
                     extract(epoch FROM coalesce(t.sent_at, t.created_at))::bigint AS created_at_unix
              FROM hie_transfers t
              LEFT JOIN users u ON u.id = CASE WHEN t.sender_id = $1 THEN t.recipient_id ELSE t.sender_id END
-             WHERE (t.sender_id = $1 OR (t.recipient_id = $1 AND t.tx_hash IS NOT NULL)) ",
+             WHERE (t.sender_id = $1 OR (t.recipient_id = $1 AND (t.tx_hash IS NOT NULL OR t.family_id IS NOT NULL))) ",
             $rest
         )
     };
 }
 
-async fn load(pool: &sqlx::PgPool, user_id: Uuid, id: Uuid) -> Result<TransferView, AuthError> {
+pub(super) async fn load(pool: &sqlx::PgPool, user_id: Uuid, id: Uuid) -> Result<TransferView, AuthError> {
     sqlx::query_as::<_, TransferRow>(visible_transfers!("AND t.id = $2"))
         .bind(user_id)
         .bind(id)
@@ -279,17 +285,17 @@ pub(super) struct TransferDetails {
 }
 
 pub(super) struct CheckedDetails {
-    units: i128,
-    stored_units: i64,
-    note: Option<String>,
+    pub(super) units: i128,
+    pub(super) stored_units: i64,
+    pub(super) note: Option<String>,
     category: Option<String>,
 }
 
 #[derive(Serialize)]
 pub(super) struct PreparedTransfer {
-    transfer: TransferView,
+    pub(super) transfer: TransferView,
     #[serde(rename = "publicKey")]
-    public_key: serde_json::Value,
+    pub(super) public_key: serde_json::Value,
 }
 
 /// Trimmed text, or None when blank.
@@ -367,7 +373,7 @@ pub(super) async fn prepare_to(
 
     let unsent: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM hie_transfers
-         WHERE sender_id = $1 AND tx_hash IS NULL AND created_at > now() - interval '10 minutes'",
+         WHERE sender_id = $1 AND family_id IS NULL AND tx_hash IS NULL AND created_at > now() - interval '10 minutes'",
     )
     .bind(user.user_id)
     .fetch_one(&state.pool)
@@ -400,6 +406,7 @@ pub(super) async fn prepare_to(
             wallet_contract: &wallet,
             destination: via.as_deref().unwrap_or(&to.wallet),
             amount: units,
+            rule: OWNER_RULE,
         })
         .await
         .map_err(AuthError::Transfer)?;
@@ -444,11 +451,16 @@ struct Pending {
     pays: String,
     amount_units: i64,
     auth_xdr: String,
+    /// The wallet rule the approval is for: a family member has their own.
+    rule: i64,
+    /// A family member's access, if that is what this is.
+    access: Option<String>,
     settled: bool,
     expired: bool,
 }
 
-/// POST /transfers/{id}/send — the sender's one approval. Answers when the
+/// POST /transfers/{id}/send — the one approval, by the sender or by the family
+/// member taking it. Answers when the
 /// network confirms. If the network goes quiet after broadcasting, the payment
 /// stays `sending` and the reconciler settles it; it is never sent twice.
 pub(super) async fn send(
@@ -465,10 +477,13 @@ pub(super) async fn send(
         .ok_or(AuthError::AppSessionRequired)?
         .user_id;
     let pending: Pending = sqlx::query_as(
-        "SELECT sender_wallet, coalesce(via_wallet, recipient_wallet) AS pays, amount_units, auth_xdr,
-                (claimed_at IS NOT NULL OR tx_hash IS NOT NULL) AS settled,
-                created_at < now() - interval '10 minutes' AS expired
-         FROM hie_transfers WHERE id = $1 AND sender_id = $2",
+        "SELECT t.sender_wallet, coalesce(t.via_wallet, t.recipient_wallet) AS pays, t.amount_units,
+                t.auth_xdr, coalesce(f.rule_id, 0) AS rule, f.state AS access,
+                (t.claimed_at IS NOT NULL OR t.tx_hash IS NOT NULL) AS settled,
+                t.created_at < now() - interval '10 minutes' AS expired
+         FROM hie_transfers t LEFT JOIN family_access f ON f.id = t.family_id
+         WHERE t.id = $1
+           AND CASE WHEN t.family_id IS NULL THEN t.sender_id ELSE t.recipient_id END = $2",
     )
     .bind(id)
     .bind(user_id)
@@ -481,10 +496,17 @@ pub(super) async fn send(
     if pending.expired {
         return Err(AuthError::PaymentAuthInvalid);
     }
+    // The wallet would refuse these too; this says why sooner.
+    match pending.access.as_deref() {
+        None | Some("active") => {}
+        Some("paused") => return Err(AuthError::TransferInvalid("family_paused")),
+        Some(_) => return Err(AuthError::Transfer(TransferError::AccessEnded)),
+    }
+    let rule = u32::try_from(pending.rule).map_err(|_| AuthError::PaymentAuthInvalid)?;
     let passkey =
         user_passkey_by_cred(&state.pool, user_id, input.credential.raw_id.as_ref()).await?;
     let challenge =
-        crate::stellar::transfer_challenge(&pending.auth_xdr).map_err(AuthError::Transfer)?;
+        rule_challenge(&pending.auth_xdr, rule).map_err(AuthError::Transfer)?;
     check_assertion(&input.credential, &passkey, &challenge, &state.allowed_origin)?;
 
     // Claim it, so two taps can't both broadcast.
@@ -505,6 +527,7 @@ pub(super) async fn send(
                     wallet_contract: &pending.sender_wallet,
                     destination: &pending.pays,
                     amount: pending.amount_units.into(),
+                    rule,
                 };
                 let sent = broadcast_approved(
                     &state,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::{
     pin,
     controller::{self, AuthState},
-    crypto, deposits, google, linq, offramp, passkey_login, reconfig, session, transfers, username, wallet,
+    crypto, deposits, family, google, linq, offramp, passkey_login, reconfig, session, transfers, username, wallet,
     wallet_access,
 };
 
@@ -29,6 +29,7 @@ pub(super) fn router(state: AuthState) -> Router {
         // Safety net for offramp orders: drain stored webhooks and poll open orders.
         offramp::spawn_offramp_reconciler(state.clone());
         transfers::spawn_reconciler(state.clone());
+        family::spawn_reconciler(state.clone());
     } else {
         tracing::warn!("HIE_DISABLE_WORKERS set — background wallet/deposit/offramp workers are OFF");
     }
@@ -114,6 +115,12 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/transfers/recipients/{tag}", get(transfers::recipient))
         .route("/transfers/{id}", get(transfers::get))
         .route("/transfers/{id}/send", post(transfers::send))
+        .route("/family", get(family::list))
+        .route("/family/prepare", post(family::prepare_add))
+        .route("/family/{id}/changes", post(family::prepare_change))
+        .route("/family/{id}/take", post(family::prepare_take))
+        .route("/family/changes/{id}", get(family::get_change))
+        .route("/family/changes/{id}/approve", post(family::approve))
         .route("/crypto/recipients/{address}", get(crypto::recipient))
         .route("/crypto/intents", post(crypto::create_intent))
         .route("/crypto/intents/{id}", get(transfers::get))

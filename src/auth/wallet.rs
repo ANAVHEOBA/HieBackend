@@ -243,6 +243,7 @@ pub(super) async fn add_signer(
                 client_data_json: req.credential.response.client_data_json.as_ref(),
                 signature_der: req.credential.response.signature.as_ref(),
             },
+            crate::stellar::OWNER_RULE,
         )
         .map_err(AuthError::Transfer)?;
 

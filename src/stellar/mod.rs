@@ -1,14 +1,16 @@
 mod cctp;
 mod deployment;
+mod family;
 mod passkey;
 mod send;
 mod signer;
 mod wallet;
 
 pub(crate) use cctp::FORWARDER;
+pub(crate) use family::{FamilyCall, SECONDS_PER_LEDGER};
 pub(crate) use passkey::Assertion;
 pub(crate) use send::{
-    Fate, PaymentMemo, RecipientCheck, SUBMIT_ATTEMPTS, is_address, split_muxed, TransferError, TransferRequest, transfer_challenge, usdc_base_units,
+    Fate, OWNER_RULE, PaymentMemo, RecipientCheck, SUBMIT_ATTEMPTS, is_address, rule_challenge, split_muxed, TransferError, TransferRequest, transfer_challenge, usdc_base_units,
 };
 pub(crate) use wallet::{PreparedWallet, VerifiedWallet, WalletError, is_wallet_passkey};
 
@@ -27,10 +29,53 @@ use stellar_rpc_client::Client;
 use stellar_xdr::AccountId;
 use webauthn_rs::prelude::Url;
 
-use deployment::{ACCOUNT_WASM_HASH, Deployment, WEBAUTHN_VERIFIER_ADDRESS};
+use deployment::{ACCOUNT_WASM_HASH, Deployment};
 
 pub const DEFAULT_MAINNET_RPC_URL: &str = "https://mainnet.sorobanrpc.com";
-const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
+
+/// Everything that differs between Stellar's networks.
+struct Network {
+    passphrase: &'static str,
+    usdc_issuer: &'static str,
+    webauthn_verifier: &'static str,
+    /// OpenZeppelin's spending-limit policy, v0.8.0 like the wallets. One
+    /// shared contract; each wallet's limits are kept apart inside it.
+    spending_limit: &'static str,
+    mirrors: &'static [&'static str],
+}
+
+const MAINNET: Network = Network {
+    passphrase: "Public Global Stellar Network ; September 2015",
+    // Circle's.
+    usdc_issuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+    webauthn_verifier: "CB7HENHJ7NF34I5FFXQK7D5I3WWQRGB5O5XO77D3NXMT7LM7LOKRQ5YR",
+    spending_limit: "CDB2CVES2QMAL73US4EEAM43B4V3MBEP4K6I2UM7XZ25O4GGQE5CY3UG",
+    mirrors: &MIRROR_RPC_URLS,
+};
+
+#[cfg(not(test))]
+fn network() -> &'static Network {
+    &MAINNET
+}
+
+/// Test builds can run against the test network, where money is play money.
+/// The real program has no such switch.
+#[cfg(test)]
+fn network() -> &'static Network {
+    static NETWORK: std::sync::OnceLock<Network> = std::sync::OnceLock::new();
+    NETWORK.get_or_init(|| match std::env::var("HIE_TEST_NETWORK").as_deref() {
+        Ok("testnet") => Network {
+            passphrase: "Test SDF Network ; September 2015",
+            // The test's own account issues its play USDC.
+            usdc_issuer: std::env::var("HIE_STELLAR_SOURCE_ACCOUNT").unwrap().leak(),
+            webauthn_verifier: "CC7EKIHQP3TN4CARQDND6CEOY2UXLWWC2X5GHTD5NLAT7BG5GPZIOM3F",
+            spending_limit: "CC3CEYQAP6NPNFIYSWL5MVZRCPJZGWX4XO7WDEJOUVGO2FZX5OONYPA5",
+            mirrors: &[],
+        },
+        _ => MAINNET,
+    })
+}
+
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 /// Public servers that also carry and watch our payments. Each sees a new
 /// ledger at a slightly different moment, so the first to answer wins.
@@ -117,13 +162,14 @@ impl Mainnet {
         };
         let fee_payer = match &source_account {
             Some(source) => {
-                signer::FeePayer::from_env(source, MAINNET_PASSPHRASE)?.map(Arc::new)
+                signer::FeePayer::from_env(source, network().passphrase)?.map(Arc::new)
             }
             None => None,
         };
         Ok(Self {
             rpc: Client::new(url.as_str()).context("could not configure Stellar RPC client")?,
-            mirrors: MIRROR_RPC_URLS
+            mirrors: network()
+                .mirrors
                 .iter()
                 .map(|url| Client::new(url).context("could not configure Stellar mirror"))
                 .collect::<anyhow::Result<_>>()?,
@@ -155,7 +201,7 @@ async fn mainnet_connection(
     .await
     .map_err(|_| ConnectionError::RpcUnavailable)?
     .map_err(|_| ConnectionError::RpcUnavailable)?;
-    if network.passphrase != MAINNET_PASSPHRASE {
+    if network.passphrase != self::network().passphrase {
         return Err(ConnectionError::NetworkMismatch);
     }
     mainnet.deployment.verify(&ledger).map_err(|error| {
@@ -166,9 +212,9 @@ async fn mainnet_connection(
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(MainnetConnection {
-            network_passphrase: MAINNET_PASSPHRASE,
+            network_passphrase: self::network().passphrase,
             account_wasm_hash: ACCOUNT_WASM_HASH,
-            webauthn_verifier_address: WEBAUTHN_VERIFIER_ADDRESS,
+            webauthn_verifier_address: self::network().webauthn_verifier,
             protocol_version: network.protocol_version,
             latest_ledger: ledger.latest_ledger,
         }),

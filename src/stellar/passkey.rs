@@ -13,15 +13,12 @@ use stellar_xdr::{
 };
 
 use super::{
-    MAINNET_PASSPHRASE,
+    network,
     send::TransferError,
     wallet::{symbol, vector},
 };
 
 const XDR_DEPTH: u32 = 64;
-/// Wallets are deployed with a single default rule, id 0.
-const DEFAULT_RULE: u32 = 0;
-
 /// The parts of a WebAuthn assertion the verifier contract needs.
 pub(crate) struct Assertion<'a> {
     pub authenticator_data: &'a [u8],
@@ -55,8 +52,9 @@ fn map(entries: Vec<(ScVal, ScVal)>) -> Result<ScVal, TransferError> {
     ))))
 }
 
-fn rule_ids() -> ScVal {
-    vector(vec![ScVal::U32(DEFAULT_RULE)])
+/// Which of the wallet's rules the signature is used under.
+fn rule_ids(rule: u32) -> ScVal {
+    vector(vec![ScVal::U32(rule)])
 }
 
 fn xdr(value: &impl WriteXdr) -> Result<Vec<u8>, TransferError> {
@@ -66,24 +64,27 @@ fn xdr(value: &impl WriteXdr) -> Result<Vec<u8>, TransferError> {
 }
 
 /// The 32 bytes the passkey signs (the WebAuthn challenge) for `entry`.
-pub(crate) fn challenge(entry: &SorobanAuthorizationEntry) -> Result<[u8; 32], TransferError> {
+pub(crate) fn challenge(
+    entry: &SorobanAuthorizationEntry,
+    rule: u32,
+) -> Result<[u8; 32], TransferError> {
     let SorobanCredentials::Address(credentials) = &entry.credentials else {
         return Err(TransferError::AuthMismatch);
     };
     let payload = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-        network_id: Hash(Sha256::digest(MAINNET_PASSPHRASE.as_bytes()).into()),
+        network_id: Hash(Sha256::digest(network().passphrase.as_bytes()).into()),
         nonce: credentials.nonce,
         signature_expiration_ledger: credentials.signature_expiration_ledger,
         invocation: entry.root_invocation.clone(),
     });
     let payload: [u8; 32] = Sha256::digest(xdr(&payload)?).into();
-    digest(&credentials.address, &payload)
+    digest(&credentials.address, &payload, rule)
 }
 
-fn digest(account: &ScAddress, payload: &[u8; 32]) -> Result<[u8; 32], TransferError> {
+fn digest(account: &ScAddress, payload: &[u8; 32], rule: u32) -> Result<[u8; 32], TransferError> {
     let preimage = record(vec![
         ("account", ScVal::Address(account.clone())),
-        ("context_rule_ids", rule_ids()),
+        ("context_rule_ids", rule_ids(rule)),
         ("signature_payload", bytes(payload)?),
     ])?;
     Ok(Sha256::digest(xdr(&preimage)?).into())
@@ -94,8 +95,9 @@ pub(crate) fn attach(
     entry: &mut SorobanAuthorizationEntry,
     signer: ScVal,
     assertion: &Assertion<'_>,
+    rule: u32,
 ) -> Result<(), TransferError> {
-    attach_signers(entry, &[(signer, assertion)])
+    attach_signers(entry, &[(signer, assertion)], rule)
 }
 
 /// Attach one or more signers' assertions to `entry`. A rule with no policy is
@@ -105,6 +107,7 @@ pub(crate) fn attach(
 pub(crate) fn attach_signers(
     entry: &mut SorobanAuthorizationEntry,
     signers: &[(ScVal, &Assertion<'_>)],
+    rule: u32,
 ) -> Result<(), TransferError> {
     let mut entries: Vec<(ScVal, ScVal)> = Vec::with_capacity(signers.len());
     for (signer, assertion) in signers {
@@ -122,7 +125,7 @@ pub(crate) fn attach_signers(
     // A Soroban map must have keys in ascending XDR order, or the host rejects it.
     entries.sort_by(|a, b| sort_key(&a.0).cmp(&sort_key(&b.0)));
     let auth_payload = record(vec![
-        ("context_rule_ids", rule_ids()),
+        ("context_rule_ids", rule_ids(rule)),
         ("signers", map(entries)?),
     ])?;
     let SorobanCredentials::Address(credentials) = &mut entry.credentials else {
@@ -182,6 +185,7 @@ mod tests {
             wallet_contract: &wallet,
             destination: &destination,
             amount: 1,
+            rule: 0,
         };
         let key = SigningKey::from_slice(&[7; 32]).unwrap();
         let mut authenticator_data = vec![0u8; 37];
@@ -206,6 +210,7 @@ mod tests {
                         client_data_json: client_data.as_bytes(),
                         signature_der: signed.to_der().as_bytes(),
                     },
+                    0,
                 )
                 .unwrap();
             println!("--- wrong_challenge={wrong_challenge}");

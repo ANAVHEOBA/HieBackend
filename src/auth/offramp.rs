@@ -2208,6 +2208,7 @@ pub(super) async fn prepare_payment(
             wallet_contract: &wallet,
             destination: &order.wallet_address,
             amount,
+            rule: crate::stellar::OWNER_RULE,
         })
         .await
         .map_err(AuthError::Transfer)?;
@@ -2348,6 +2349,7 @@ pub(super) async fn submit_send(
                     wallet_contract: &wallet,
                     destination: &destination,
                     amount,
+                    rule: crate::stellar::OWNER_RULE,
                 };
                 send_claimed(&state, id, &request, &auth_xdr, &passkey, &req.credential).await
             })
@@ -2427,6 +2429,7 @@ pub(super) async fn broadcast_approved(
                 client_data_json: credential.response.client_data_json.as_ref(),
                 signature_der: credential.response.signature.as_ref(),
             },
+            request.rule,
         )
         .map_err(not_sent)?;
 
