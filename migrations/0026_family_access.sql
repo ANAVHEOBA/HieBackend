@@ -9,6 +9,8 @@ CREATE TABLE family_access (
     id             UUID PRIMARY KEY,
     owner_id       UUID NOT NULL REFERENCES users (id),
     member_id      UUID NOT NULL REFERENCES users (id),
+    -- What the owner calls them. Only the owner sees it.
+    member_name    TEXT CHECK (char_length(member_name) BETWEEN 1 AND 20),
     owner_wallet   TEXT NOT NULL,
     -- USDC base units (10^7 per USDC).
     limit_units    BIGINT NOT NULL CHECK (limit_units > 0),

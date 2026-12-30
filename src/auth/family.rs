@@ -16,7 +16,7 @@ use std::time::Duration;
 use axum::{
     Json,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
 };
 use axum_extra::extract::cookie::CookieJar;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ const MIN_LIMIT_UNITS: i128 = 10_000_000;
 /// The contract has no pause, but it takes a limit too small to be any use.
 const PAUSED_LIMIT_UNITS: i128 = 1;
 const MAX_MEMBERS: i64 = 5;
+const MAX_NAME_CHARS: usize = 20;
 /// The wallet takes 15 keys in a rule; nobody has this many devices.
 const MAX_PASSKEYS: usize = 10;
 /// Hie pays the network for every change.
@@ -111,6 +112,7 @@ struct AccessRow {
     id: Uuid,
     mine: bool,
     tag: Option<String>,
+    name: Option<String>,
     owner_wallet: String,
     limit_units: i64,
     period_days: i32,
@@ -124,6 +126,8 @@ pub(super) struct AccessView {
     id: Uuid,
     /// The other person.
     tag: Option<String>,
+    /// What I call them. Only ever shown to me, so null in `receiving`.
+    name: Option<String>,
     /// "adding", "active" or "paused".
     state: String,
     limit_usdc: String,
@@ -156,7 +160,8 @@ pub(super) async fn list(
         .await?
         .ok_or(AuthError::AppSessionRequired)?;
     let rows: Vec<AccessRow> = sqlx::query_as(
-        "SELECT a.id, a.owner_id = $1 AS mine, u.username AS tag, a.owner_wallet, a.limit_units,
+        "SELECT a.id, a.owner_id = $1 AS mine, u.username AS tag,
+                CASE WHEN a.owner_id = $1 THEN a.member_name END AS name, a.owner_wallet, a.limit_units,
                 a.period_days, a.rule_id, a.state,
                 EXISTS (SELECT 1 FROM passkeys p
                         WHERE p.user_id = a.member_id AND p.credential_id <> ALL(a.credential_ids))
@@ -200,6 +205,7 @@ pub(super) async fn list(
         let view = AccessView {
             id: row.id,
             tag: row.tag,
+            name: row.name,
             limit_usdc: format_usdc(limit),
             period_days: row.period_days,
             spent_usdc: allowance.map(|allowance| format_usdc(allowance.spent)),
@@ -300,6 +306,49 @@ fn limit_units(amount: &str) -> Result<i64, AuthError> {
         .ok_or(invalid("family_limit_invalid"))
 }
 
+/// What the owner calls someone, like "Mum". Empty means just their tag.
+fn member_name(name: &str) -> Result<Option<String>, AuthError> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(invalid("family_name_invalid"));
+    }
+    Ok((!name.is_empty()).then_some(name))
+}
+
+#[derive(Deserialize)]
+pub(super) struct NameRequest {
+    name: String,
+}
+
+/// POST /family/{id}/name — what I call them. Stays in Hie: it never goes on
+/// the network, so it needs no approval.
+pub(super) async fn rename(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NameRequest>,
+) -> Result<StatusCode, AuthError> {
+    state.check_origin(&headers)?;
+    let user = state
+        .signed_in_user(&cookies)
+        .await?
+        .ok_or(AuthError::AppSessionRequired)?;
+    let renamed = sqlx::query(
+        "UPDATE family_access SET member_name = $3
+         WHERE id = $1 AND owner_id = $2 AND state IN ('adding', 'active', 'paused')",
+    )
+    .bind(id)
+    .bind(user.user_id)
+    .bind(member_name(&input.name)?)
+    .execute(&state.pool)
+    .await?;
+    if renamed.rows_affected() == 0 {
+        return Err(AuthError::TransferNotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 pub(super) struct AddRequest {
     tag: String,
@@ -307,6 +356,8 @@ pub(super) struct AddRequest {
     limit_usdc: String,
     /// 1, 7 or 30.
     period_days: i32,
+    #[serde(default)]
+    name: String,
 }
 
 /// POST /family/prepare — let someone take from my wallet. Nothing changes
@@ -323,6 +374,7 @@ pub(super) async fn prepare_add(
         .await?
         .ok_or(AuthError::AppSessionRequired)?;
     let limit = limit_units(&input.limit_usdc)?;
+    let name = member_name(&input.name)?;
     if ![1, 7, 30].contains(&input.period_days) {
         return Err(invalid("family_period_invalid"));
     }
@@ -375,8 +427,9 @@ pub(super) async fn prepare_add(
     sqlx::query(
         "WITH access AS (
            INSERT INTO family_access
-             (id, owner_id, member_id, owner_wallet, limit_units, period_days, credential_ids)
-           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id)
+             (id, owner_id, member_id, owner_wallet, limit_units, period_days, credential_ids,
+              member_name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $10) RETURNING id)
          INSERT INTO family_changes (id, access_id, kind, auth_xdr)
          SELECT $8, id, 'add', $9 FROM access",
     )
@@ -389,6 +442,7 @@ pub(super) async fn prepare_add(
     .bind(ids(&passkeys))
     .bind(id)
     .bind(&auth_xdr)
+    .bind(name)
     .execute(&state.pool)
     .await?;
     Ok(Json(PreparedChange {
@@ -1146,6 +1200,15 @@ mod tests {
         assert_eq!((&mine["giving"][0]["tag"], &mine["receiving"]), (&json!("mum"), &json!([])));
         assert_eq!((&hers["receiving"][0]["tag"], &hers["giving"]), (&json!("ada"), &json!([])));
         assert_eq!(theirs, json!({ "giving": [], "receiving": [] }));
+
+        let name = format!("/family/{id}/name");
+        assert_eq!(call(&app, &ada, "POST", &name, json!({ "name": "  My   Mum " })).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, &ada, "POST", &name, json!({ "name": "m".repeat(21) })).await.1["error"], "family_name_invalid");
+        for who in [&mum, &eve] {
+            assert_eq!(call(&app, who, "POST", &name, json!({ "name": "x" })).await.0, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(list(&ada).await["giving"][0]["name"], "My Mum");
+        assert_eq!(list(&mum).await["receiving"][0]["name"], Value::Null, "what I call someone is private");
         assert_eq!(mine["giving"][0]["available_usdc"], Value::Null, "unknown is not zero");
 
         let state = async |state: &'static str| {

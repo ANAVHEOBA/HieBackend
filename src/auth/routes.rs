@@ -118,6 +118,7 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/family", get(family::list))
         .route("/family/prepare", post(family::prepare_add))
         .route("/family/{id}/changes", post(family::prepare_change))
+        .route("/family/{id}/name", post(family::rename))
         .route("/family/{id}/take", post(family::prepare_take))
         .route("/family/changes/{id}", get(family::get_change))
         .route("/family/changes/{id}/approve", post(family::approve))
