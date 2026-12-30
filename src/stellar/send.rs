@@ -187,6 +187,25 @@ fn transfer_args(from: &ScAddress, to: &ScAddress, amount: i128) -> [ScVal; 3] {
     ]
 }
 
+/// The account contract's own signer-management entry point. OpenZeppelin
+/// stellar-accounts v0.8.0: `add_signer(context_rule_id: u32, signer: Signer)`.
+/// It runs `current_contract_address().require_auth()`, so the account itself
+/// must authorize — satisfied by an existing signer's passkey assertion.
+fn add_signer_symbol() -> ScSymbol {
+    ScSymbol("add_signer".try_into().expect("short symbol"))
+}
+
+/// Rule 0 is the account's Default rule, created at deployment and holding the
+/// original signer. Attaching the new signer here gives it the same authority
+/// as the first — it can pay, and can itself add further signers.
+const DEFAULT_CONTEXT_RULE: u32 = 0;
+
+/// `add_signer(DEFAULT_CONTEXT_RULE, signer)` arguments. `signer` is the
+/// `Signer::External(verifier, key)` ScVal from `passkey_signer`.
+fn add_signer_args(signer: ScVal) -> [ScVal; 2] {
+    [ScVal::U32(DEFAULT_CONTEXT_RULE), signer]
+}
+
 /// Confirm the signed entry authorizes exactly this transfer and nothing else:
 /// the wallet is the authorizer, the invoked function is `USDC.transfer` with
 /// the expected `(from, to, amount)`, and there are no sub-invocations.
@@ -211,6 +230,39 @@ fn verify_authorization(
     };
     if &call.contract_address != usdc
         || call.function_name != transfer_symbol()
+        || call.args.as_slice() != args
+    {
+        return Err(TransferError::AuthMismatch);
+    }
+    Ok(())
+}
+
+/// Confirm the signed entry authorizes exactly `wallet.add_signer(0, signer)`
+/// on the wallet itself and nothing else: the wallet is the authorizer, the
+/// invoked contract is the wallet, the function is `add_signer` with the
+/// expected `(rule_id, signer)`, and there are no sub-invocations. The `signer`
+/// is rebuilt server-side from the target passkey, so a tampered entry that
+/// tried to register a different key is refused here before it is sponsored.
+fn verify_add_signer_authorization(
+    entry: &SorobanAuthorizationEntry,
+    wallet: &ScAddress,
+    args: &[ScVal; 2],
+) -> Result<(), TransferError> {
+    let SorobanCredentials::Address(credentials) = &entry.credentials else {
+        return Err(TransferError::AuthMismatch);
+    };
+    if &credentials.address != wallet {
+        return Err(TransferError::AuthMismatch);
+    }
+    let invocation = &entry.root_invocation;
+    if !invocation.sub_invocations.is_empty() {
+        return Err(TransferError::AuthMismatch);
+    }
+    let SorobanAuthorizedFunction::ContractFn(call) = &invocation.function else {
+        return Err(TransferError::AuthMismatch);
+    };
+    if &call.contract_address != wallet
+        || call.function_name != add_signer_symbol()
         || call.args.as_slice() != args
     {
         return Err(TransferError::AuthMismatch);
@@ -633,6 +685,169 @@ impl Mainnet {
             }
         }
         Ok(0)
+    }
+
+    /// Build the unsigned authorization for adding `new_passkey` as a signer on
+    /// the wallet's Default rule. Returns the entry as base64 XDR and the
+    /// challenge the EXISTING signer's passkey must sign. Mirrors
+    /// `prepare_transfer`, but the invocation is the wallet calling
+    /// `add_signer(0, <new signer>)` on itself.
+    pub(crate) async fn prepare_add_signer(
+        &self,
+        wallet_contract: &str,
+        new_passkey: &Passkey,
+    ) -> Result<(String, [u8; 32]), TransferError> {
+        if self.fee_payer.is_none() {
+            return Err(TransferError::SigningUnavailable);
+        }
+        let wallet = parse_address(wallet_contract)?;
+        if !matches!(wallet, ScAddress::Contract(_)) {
+            return Err(TransferError::InvalidInput);
+        }
+        let (_, signer) = passkey_signer(new_passkey, &self.deployment.verifier_address)
+            .map_err(|_| TransferError::InvalidInput)?;
+        let latest = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_latest_ledger())
+            .await
+            .map_err(|_| TransferError::NetworkUnavailable)?
+            .map_err(rpc_error)?;
+        let random = Uuid::new_v4().into_bytes();
+        let nonce = i64::from_be_bytes(random[8..].try_into().expect("eight bytes"));
+        let entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+                address: wallet.clone(),
+                nonce,
+                signature_expiration_ledger: latest.sequence + AUTH_TTL_LEDGERS,
+                signature: ScVal::Void,
+            }),
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: wallet,
+                    function_name: add_signer_symbol(),
+                    args: add_signer_args(signer)
+                        .to_vec()
+                        .try_into()
+                        .expect("two arguments"),
+                }),
+                sub_invocations: Default::default(),
+            },
+        };
+        let challenge = passkey::challenge(&entry)?;
+        let xdr = entry
+            .to_xdr_base64(Limits::depth(XDR_DEPTH))
+            .map_err(|_| TransferError::InvalidInput)?;
+        Ok((xdr, challenge))
+    }
+
+    /// Verify the signed `add_signer` authorization against the exact target
+    /// signer, simulate it under enforce mode (so a bad passkey signature or an
+    /// unauthorized signer is rejected here, not at submission), sponsor the
+    /// fee, and return the signed transaction and its hash. Nothing is sent, so
+    /// every error here means the signer set did not change.
+    pub(crate) async fn sponsor_add_signer(
+        &self,
+        wallet_contract: &str,
+        new_passkey: &Passkey,
+        entry: SorobanAuthorizationEntry,
+    ) -> Result<(TransactionEnvelope, String), TransferError> {
+        let fee_payer = self
+            .fee_payer
+            .as_ref()
+            .ok_or(TransferError::SigningUnavailable)?;
+        let source = self
+            .source_account
+            .as_deref()
+            .ok_or(TransferError::SigningUnavailable)?;
+        let source_id: AccountId = source.parse().map_err(|_| TransferError::SigningUnavailable)?;
+        let PublicKey::PublicKeyTypeEd25519(source_key) = source_id.0;
+
+        let wallet = parse_address(wallet_contract)?;
+        if !matches!(wallet, ScAddress::Contract(_)) {
+            return Err(TransferError::InvalidInput);
+        }
+        let (_, signer) = passkey_signer(new_passkey, &self.deployment.verifier_address)
+            .map_err(|_| TransferError::InvalidInput)?;
+        let args = add_signer_args(signer);
+
+        verify_add_signer_authorization(&entry, &wallet, &args)?;
+
+        let function = HostFunction::InvokeContract(InvokeContractArgs {
+            contract_address: wallet,
+            function_name: add_signer_symbol(),
+            args: args.to_vec().try_into().expect("two arguments"),
+        });
+        let auth = vec![entry]
+            .try_into()
+            .map_err(|_| TransferError::InvalidInput)?;
+        let operation = Operation {
+            source_account: None,
+            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                host_function: function,
+                auth,
+            }),
+        };
+
+        tokio::time::timeout(RPC_TIMEOUT * 2, async {
+            let account = self.rpc.get_account(source).await.map_err(rpc_error)?;
+            let sequence = account
+                .seq_num
+                .0
+                .checked_add(1)
+                .ok_or(TransferError::NetworkUnavailable)?;
+            let expires_at = OffsetDateTime::now_utc().unix_timestamp() + TX_TTL_SECONDS;
+            let mut tx = Transaction {
+                source_account: MuxedAccount::Ed25519(source_key.clone()),
+                seq_num: SequenceNumber(sequence),
+                fee: BASE_FEE,
+                cond: Preconditions::Time(TimeBounds {
+                    min_time: TimePoint(0),
+                    max_time: TimePoint(expires_at as u64),
+                }),
+                memo: Memo::None,
+                operations: vec![operation.clone()].try_into().expect("one operation"),
+                ext: TransactionExt::V0,
+            };
+
+            // Enforce mode runs the account's __check_auth with the provided
+            // passkey signature, so an invalid signature or a signer that no
+            // rule authorizes surfaces here instead of as a failed submission.
+            let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: tx.clone(),
+                signatures: Default::default(),
+            });
+            let sim = self
+                .rpc
+                .simulate_transaction_envelope(&envelope, Some(AuthMode::Enforce))
+                .await
+                .map_err(rpc_error)?;
+            if sim.error.is_some() || sim.restore_preamble.is_some() {
+                let detail: Vec<_> = sim
+                    .events
+                    .iter()
+                    .filter_map(|event| {
+                        DiagnosticEvent::from_xdr_base64(event, Limits::depth(XDR_DEPTH)).ok()
+                    })
+                    .map(|event| event.event.body)
+                    .collect();
+                tracing::warn!(error = ?sim.error, "add_signer simulation rejected");
+                tracing::debug!(?detail, "simulation events");
+                return Err(TransferError::Rejected);
+            }
+            let soroban_data = SorobanTransactionData::from_xdr_base64(
+                &sim.transaction_data,
+                Limits::depth(XDR_DEPTH),
+            )
+            .map_err(|_| TransferError::Rejected)?;
+            tx.ext = TransactionExt::V1(soroban_data);
+            tx.fee = u32::try_from(sim.min_resource_fee)
+                .ok()
+                .and_then(|fee| fee.checked_add(BASE_FEE))
+                .ok_or(TransferError::Rejected)?;
+
+            let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
+            Ok((signed, hash.to_string()))
+        })
+        .await
+        .map_err(|_| TransferError::NetworkUnavailable)?
     }
 }
 

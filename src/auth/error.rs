@@ -62,6 +62,8 @@ pub(super) enum AuthError {
     PaymentAuthRequired,
     /// The user has no linked Stellar smart wallet to send the deposit from.
     WalletNotLinked,
+    /// No second passkey on the account to register as a wallet signer.
+    AddSignerNoTarget,
     /// The offramp deposit can only be sent on-chain for a Stellar order.
     OfframpSendUnsupportedChain,
     /// The order isn't in a state where we send its deposit (manual deposit,
@@ -255,6 +257,7 @@ impl IntoResponse for AuthError {
                 }
                 Self::LinqWebhookBadPayload => (StatusCode::BAD_REQUEST, "invalid_payload", None),
                 Self::WalletNotLinked => (StatusCode::CONFLICT, "wallet_not_linked", None),
+                Self::AddSignerNoTarget => (StatusCode::CONFLICT, "no_device_to_add", None),
                 Self::OfframpSendUnsupportedChain => {
                     (StatusCode::BAD_REQUEST, "offramp_send_unsupported_chain", None)
                 }

@@ -518,6 +518,48 @@ mod tests {
 
     use super::*;
 
+    /// Reads the live signer set of wisdomvolt's wallet after the add_signer
+    /// rescue: rule 0 should now list TWO signer ids and SignerData(1) should
+    /// exist. Prove a second signer really landed on-chain.
+    #[tokio::test]
+    #[ignore = "reads live mainnet contract storage over RPC"]
+    async fn wallet_has_two_signers_after_add() {
+        let rpc = stellar_rpc_client::Client::new(super::super::DEFAULT_MAINNET_RPC_URL).unwrap();
+        let contract = ScAddress::Contract(
+            "CB3EIWJ6F25MBLHGO6A64IZIOPVYEKJ4QAD6EQEUHWUTVNCT3PSYB3TV"
+                .parse()
+                .unwrap(),
+        );
+        let rule0 = contract_key(&contract, vector(vec![symbol("ContextRuleData"), ScVal::U32(0)]));
+        let signer0 = contract_key(&contract, vector(vec![symbol("SignerData"), ScVal::U32(0)]));
+        let signer1 = contract_key(&contract, vector(vec![symbol("SignerData"), ScVal::U32(1)]));
+        let keys = [rule0.clone(), signer0.clone(), signer1.clone()];
+        let ledger = rpc.get_full_ledger_entries(&keys).await.unwrap();
+
+        let data_of = |want: &LedgerKey| -> Option<ScVal> {
+            ledger.entries.iter().find(|e| &e.key == want).and_then(|e| {
+                if let LedgerEntryData::ContractData(d) = &e.val {
+                    Some(d.val.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
+        let rule = data_of(&rule0).expect("rule 0 present");
+        let signer_ids = map_field(&rule, "signer_ids").cloned();
+        println!("rule 0 signer_ids = {signer_ids:?}");
+        println!("SignerData(0) present = {}", data_of(&signer0).is_some());
+        println!("SignerData(1) present = {}", data_of(&signer1).is_some());
+
+        assert!(data_of(&signer1).is_some(), "SignerData(1) missing — second signer did not land");
+        if let Some(ScVal::Vec(Some(ids))) = signer_ids {
+            assert_eq!(ids.len(), 2, "rule 0 should list two signer ids");
+        } else {
+            panic!("rule 0 signer_ids not a vec");
+        }
+    }
+
     fn map(entries: Vec<(ScVal, ScVal)>) -> ScMap {
         ScMap(
             entries

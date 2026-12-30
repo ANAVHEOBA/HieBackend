@@ -15,13 +15,21 @@ use super::{
 
 pub(super) fn router(state: AuthState) -> Router {
     let state = Arc::new(state);
-    // Deploy wallets for accounts that predate auto-deploy (or whose
-    // deploy failed every retry).
-    wallet::spawn_backfill(state.clone());
-    // Relay USDC arriving on per-user Base addresses to Stellar via CCTP.
-    deposits::spawn_deposit_watcher(state.clone());
-    // Safety net for offramp orders: drain stored webhooks and poll open orders.
-    offramp::spawn_offramp_reconciler(state.clone());
+    // Background workers that sign/move funds on-chain or against the live DB.
+    // Disabled when HIE_DISABLE_WORKERS is set, so a second (e.g. local-rescue)
+    // instance pointed at the production DB cannot duplicate the money-movers
+    // the deployed instance already runs. Prod leaves the var unset → unchanged.
+    if std::env::var_os("HIE_DISABLE_WORKERS").is_none() {
+        // Deploy wallets for accounts that predate auto-deploy (or whose
+        // deploy failed every retry).
+        wallet::spawn_backfill(state.clone());
+        // Relay USDC arriving on per-user Base addresses to Stellar via CCTP.
+        deposits::spawn_deposit_watcher(state.clone());
+        // Safety net for offramp orders: drain stored webhooks and poll open orders.
+        offramp::spawn_offramp_reconciler(state.clone());
+    } else {
+        tracing::warn!("HIE_DISABLE_WORKERS set — background wallet/deposit/offramp workers are OFF");
+    }
     // Keep the NGN rate and bank list warm so quote/banks answer from memory.
     offramp::spawn_rate_refresher();
     offramp::spawn_banks_loader();
@@ -105,6 +113,8 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/wallet/stellar/prepare", post(wallet::prepare))
         .route("/wallet/stellar/confirm", post(wallet::confirm))
         .route("/wallet/stellar/deploy", post(wallet::deploy))
+        .route("/wallet/signers/prepare", post(wallet::prepare_add_signer))
+        .route("/wallet/signers", post(wallet::add_signer))
         .layer(middleware::map_response(no_store))
         .with_state(state)
 }
