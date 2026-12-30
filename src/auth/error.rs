@@ -73,6 +73,10 @@ pub(super) enum AuthError {
     OfframpSendInProgress,
     /// The on-chain deposit send failed; the variant carries the reason.
     Transfer(crate::stellar::TransferError),
+    /// A Hie tag payment the user has to correct; the code says how.
+    TransferInvalid(&'static str),
+    TransferNotFound,
+    TransferRateLimited,
     /// The payment authorization is missing, expired, or already used.
     PaymentAuthInvalid,
     /// A webhook arrived but no secret is configured to verify it.
@@ -257,6 +261,11 @@ impl IntoResponse for AuthError {
                 }
                 Self::LinqWebhookBadPayload => (StatusCode::BAD_REQUEST, "invalid_payload", None),
                 Self::WalletNotLinked => (StatusCode::CONFLICT, "wallet_not_linked", None),
+                Self::TransferInvalid(code) => (StatusCode::BAD_REQUEST, code, None),
+                Self::TransferNotFound => (StatusCode::NOT_FOUND, "transfer_not_found", None),
+                Self::TransferRateLimited => {
+                    (StatusCode::TOO_MANY_REQUESTS, "transfer_rate_limited", None)
+                }
                 Self::AddSignerNoTarget => (StatusCode::CONFLICT, "no_device_to_add", None),
                 Self::OfframpSendUnsupportedChain => {
                     (StatusCode::BAD_REQUEST, "offramp_send_unsupported_chain", None)

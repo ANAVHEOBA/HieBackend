@@ -262,7 +262,7 @@ pub(super) async fn add_signer(
 }
 
 /// 7-decimal base units -> decimal string, trailing zeros trimmed.
-fn format_usdc(units: i128) -> String {
+pub(super) fn format_usdc(units: i128) -> String {
     let whole = units / 10_000_000;
     let frac = (units % 10_000_000).unsigned_abs();
     if frac == 0 {

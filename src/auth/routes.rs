@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::{
     pin,
     controller::{self, AuthState},
-    deposits, google, linq, offramp, passkey_login, reconfig, session, username, wallet,
+    deposits, google, linq, offramp, passkey_login, reconfig, session, transfers, username, wallet,
     wallet_access,
 };
 
@@ -28,6 +28,7 @@ pub(super) fn router(state: AuthState) -> Router {
         deposits::spawn_deposit_watcher(state.clone());
         // Safety net for offramp orders: drain stored webhooks and poll open orders.
         offramp::spawn_offramp_reconciler(state.clone());
+        transfers::spawn_reconciler(state.clone());
     } else {
         tracing::warn!("HIE_DISABLE_WORKERS set — background wallet/deposit/offramp workers are OFF");
     }
@@ -107,6 +108,12 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/onramp/orders/{id}/refresh", post(offramp::refresh_onramp))
         .route("/onramp/orders/{id}/receipt", get(offramp::receipt_onramp))
         .route("/webhooks/linq", post(offramp::webhook))
+        .route("/transfers", get(transfers::list))
+        .route("/transfers/prepare", post(transfers::prepare))
+        .route("/transfers/people", get(transfers::people))
+        .route("/transfers/recipients/{tag}", get(transfers::recipient))
+        .route("/transfers/{id}", get(transfers::get))
+        .route("/transfers/{id}/send", post(transfers::send))
         .route("/wallet/addresses", get(deposits::addresses))
         .route("/wallet/deposits", get(deposits::list))
         .route("/wallet/balance", get(wallet::balance))

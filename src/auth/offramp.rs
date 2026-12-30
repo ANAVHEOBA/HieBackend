@@ -2087,7 +2087,7 @@ pub(super) struct SubmitSendRequest {
 /// on-chain signer (see /wallet/signers), any enrolled device can approve a
 /// payment — not just the original key. Enforce-mode simulation rejects a
 /// passkey that is not actually a signer, so offering all of them is safe.
-async fn user_passkeys(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Passkey>, AuthError> {
+pub(super) async fn user_passkeys(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Passkey>, AuthError> {
     let passkeys: Vec<Passkey> = sqlx::query_scalar::<_, DbJson<Passkey>>(
         "SELECT credential FROM passkeys WHERE user_id = $1",
     )
@@ -2106,7 +2106,7 @@ async fn user_passkeys(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Passkey
 /// The specific account passkey the browser signed with, found by the
 /// assertion's credential id. Used so the server attaches the signer that
 /// actually signed, whichever enrolled device it was.
-async fn user_passkey_by_cred(
+pub(super) async fn user_passkey_by_cred(
     pool: &sqlx::PgPool,
     user_id: Uuid,
     credential_id: &[u8],
@@ -2225,26 +2225,35 @@ pub(super) async fn prepare_payment(
         return Err(AuthError::OfframpSendInProgress);
     }
 
+    Ok(Json(PreparedPayment {
+        order,
+        public_key: passkey_request(&state, &passkeys, &challenge),
+    }))
+}
+
+/// Options for `navigator.credentials.get` that approve `challenge`.
+pub(super) fn passkey_request(
+    state: &AuthState,
+    passkeys: &[Passkey],
+    challenge: &[u8; 32],
+) -> serde_json::Value {
     let rp_id = Url::parse(&state.allowed_origin)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned));
-    Ok(Json(PreparedPayment {
-        order,
-        public_key: serde_json::json!({
-            "challenge": BASE64_URL_SAFE_NO_PAD.encode(challenge),
-            "rpId": rp_id,
-            "timeout": REGISTRATION_TTL_SECONDS * 1000,
-            "userVerification": "required",
-            "allowCredentials": passkeys.iter()
-                .map(|p| serde_json::json!({ "type": "public-key", "id": BASE64_URL_SAFE_NO_PAD.encode(p.cred_id()) }))
-                .collect::<Vec<_>>(),
-        }),
-    }))
+    serde_json::json!({
+        "challenge": BASE64_URL_SAFE_NO_PAD.encode(challenge),
+        "rpId": rp_id,
+        "timeout": REGISTRATION_TTL_SECONDS * 1000,
+        "userVerification": "required",
+        "allowCredentials": passkeys.iter()
+            .map(|p| serde_json::json!({ "type": "public-key", "id": BASE64_URL_SAFE_NO_PAD.encode(p.cred_id()) }))
+            .collect::<Vec<_>>(),
+    })
 }
 
 /// Refuse an assertion that isn't for this transfer, by this wallet's passkey,
 /// from our own site. The contract checks the signature itself.
-fn check_assertion(
+pub(super) fn check_assertion(
     credential: &PublicKeyCredential,
     passkey: &Passkey,
     challenge: &[u8; 32],
@@ -2363,7 +2372,8 @@ async fn send_claimed(
     passkey: &Passkey,
     credential: &PublicKeyCredential,
 ) -> Result<(), AuthError> {
-    match try_send(state, id, request, auth_xdr, passkey, credential).await {
+    let record_hash = "UPDATE offramp_orders SET deposit_submitted_hash = $2 WHERE id = $1";
+    match broadcast_approved(state, id, record_hash, request, auth_xdr, passkey, credential).await {
         Ok(hash) => {
             sqlx::query(
                 "UPDATE offramp_orders SET deposit_tx_hash = $2, updated_at = now() WHERE id = $1",
@@ -2385,16 +2395,19 @@ async fn send_claimed(
     }
 }
 
-enum SendFailure {
+pub(super) enum SendFailure {
     /// The funds did not move.
     NotSent(AuthError),
     /// It was broadcast, but we don't know how it ended.
     Unknown,
 }
 
-async fn try_send(
+/// Attach the approval, pay the fee and broadcast. `record_hash` stores the
+/// transaction hash (`$2`) on row `$1`.
+pub(super) async fn broadcast_approved(
     state: &AuthState,
     id: Uuid,
+    record_hash: &'static str,
     request: &TransferRequest<'_>,
     auth_xdr: &str,
     passkey: &Passkey,
@@ -2424,7 +2437,7 @@ async fn try_send(
             .await
             .map_err(not_sent)?;
         // Written before broadcasting, so the result can always be looked up.
-        sqlx::query("UPDATE offramp_orders SET deposit_submitted_hash = $2 WHERE id = $1")
+        sqlx::query(record_hash)
             .bind(id)
             .bind(&hash)
             .execute(&state.pool)

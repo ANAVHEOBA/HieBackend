@@ -12,6 +12,7 @@ mod reconfig;
 mod routes;
 mod service;
 mod session;
+mod transfers;
 mod username;
 mod wallet;
 mod wallet_access;
