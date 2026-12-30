@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::{
     pin,
     controller::{self, AuthState},
-    crypto, deposits, family, google, linq, offramp, passkey_login, reconfig, session, transfers, username, wallet,
+    crypto, deposits, family, google, linq, offramp, passkey_login, reconfig, session, split, transfers, username, wallet,
     wallet_access,
 };
 
@@ -30,6 +30,7 @@ pub(super) fn router(state: AuthState) -> Router {
         offramp::spawn_offramp_reconciler(state.clone());
         transfers::spawn_reconciler(state.clone());
         family::spawn_reconciler(state.clone());
+        split::spawn_reconciler(state.clone());
     } else {
         tracing::warn!("HIE_DISABLE_WORKERS set — background wallet/deposit/offramp workers are OFF");
     }
@@ -122,6 +123,11 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/family/{id}/take", post(family::prepare_take))
         .route("/family/changes/{id}", get(family::get_change))
         .route("/family/changes/{id}/approve", post(family::approve))
+        .route("/split-links", get(split::list).post(split::create))
+        .route("/split-links/{id}", get(split::get))
+        .route("/split-links/{id}/approve", post(split::approve))
+        .route("/split-links/{id}/cancel", post(split::cancel))
+        .route("/split-links/join/{code}", get(split::preview).post(split::join))
         .route("/crypto/recipients/{address}", get(crypto::recipient))
         .route("/crypto/intents", post(crypto::create_intent))
         .route("/crypto/intents/{id}", get(transfers::get))

@@ -152,6 +152,7 @@ struct TransferRow {
     memo: Option<String>,
     returned: bool,
     family: bool,
+    split: bool,
     amount_units: i64,
     note: Option<String>,
     category: Option<String>,
@@ -176,6 +177,8 @@ pub(super) struct TransferView {
     tx_hash: Option<String>,
     /// Taken by a family member rather than sent by the wallet's owner.
     family: bool,
+    /// A share of a split link.
+    split: bool,
     created_at_unix: i64,
 }
 
@@ -198,6 +201,7 @@ impl From<TransferRow> for TransferView {
             category: row.category,
             tx_hash: row.tx_hash,
             family: row.family,
+            split: row.split,
             created_at_unix: row.created_at_unix,
         }
     }
@@ -213,12 +217,13 @@ macro_rules! visible_transfers {
                     t.amount_units, t.note,
                     CASE WHEN t.sender_id = $1 THEN t.category END AS category,
                     t.memo, t.refunding AS returned, t.family_id IS NOT NULL AS family,
+                    t.split_id IS NOT NULL AS split,
                     CASE WHEN t.via_wallet IS NULL THEN t.tx_hash ELSE t.forward_hash END AS tx_hash,
                     t.claimed_at IS NOT NULL AS claimed,
                     extract(epoch FROM coalesce(t.sent_at, t.created_at))::bigint AS created_at_unix
              FROM hie_transfers t
              LEFT JOIN users u ON u.id = CASE WHEN t.sender_id = $1 THEN t.recipient_id ELSE t.sender_id END
-             WHERE (t.sender_id = $1 OR (t.recipient_id = $1 AND (t.tx_hash IS NOT NULL OR t.family_id IS NOT NULL))) ",
+             WHERE (t.sender_id = $1 OR (t.recipient_id = $1 AND (t.tx_hash IS NOT NULL OR t.family_id IS NOT NULL OR t.split_id IS NOT NULL))) ",
             $rest
         )
     };
@@ -373,7 +378,7 @@ pub(super) async fn prepare_to(
 
     let unsent: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM hie_transfers
-         WHERE sender_id = $1 AND family_id IS NULL AND tx_hash IS NULL AND created_at > now() - interval '10 minutes'",
+         WHERE sender_id = $1 AND family_id IS NULL AND split_id IS NULL AND tx_hash IS NULL AND created_at > now() - interval '10 minutes'",
     )
     .bind(user.user_id)
     .fetch_one(&state.pool)
@@ -482,7 +487,7 @@ pub(super) async fn send(
                 (t.claimed_at IS NOT NULL OR t.tx_hash IS NOT NULL) AS settled,
                 t.created_at < now() - interval '10 minutes' AS expired
          FROM hie_transfers t LEFT JOIN family_access f ON f.id = t.family_id
-         WHERE t.id = $1
+         WHERE t.id = $1 AND t.split_id IS NULL
            AND CASE WHEN t.family_id IS NULL THEN t.sender_id ELSE t.recipient_id END = $2",
     )
     .bind(id)
@@ -567,7 +572,7 @@ pub(super) async fn send(
     load(&state.pool, user_id, id).await.map(Json)
 }
 
-async fn mark_sent(pool: &sqlx::PgPool, id: Uuid, hash: &str) -> Result<(), AuthError> {
+pub(super) async fn mark_sent(pool: &sqlx::PgPool, id: Uuid, hash: &str) -> Result<(), AuthError> {
     sqlx::query(
         "UPDATE hie_transfers SET tx_hash = $2, sent_at = now() WHERE id = $1 AND tx_hash IS NULL",
     )
@@ -579,7 +584,7 @@ async fn mark_sent(pool: &sqlx::PgPool, id: Uuid, hash: &str) -> Result<(), Auth
 }
 
 /// The transfer didn't happen: let it be tried again.
-async fn release(pool: &sqlx::PgPool, id: Uuid) -> Result<(), AuthError> {
+pub(super) async fn release(pool: &sqlx::PgPool, id: Uuid) -> Result<(), AuthError> {
     sqlx::query(
         "UPDATE hie_transfers SET claimed_at = NULL, submitted_hash = NULL
          WHERE id = $1 AND tx_hash IS NULL",
@@ -625,7 +630,8 @@ async fn reconcile(state: &AuthState) -> Result<(), AuthError> {
     };
     sqlx::query(
         "DELETE FROM hie_transfers
-         WHERE claimed_at IS NULL AND tx_hash IS NULL AND created_at < now() - interval '1 day'",
+         WHERE claimed_at IS NULL AND tx_hash IS NULL AND split_id IS NULL
+           AND created_at < now() - interval '1 day'",
     )
     .execute(&state.pool)
     .await?;

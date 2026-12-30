@@ -62,7 +62,7 @@ fn name(function: &str) -> ScSymbol {
     ScSymbol(function.try_into().expect("short symbol"))
 }
 
-fn record(fields: Vec<(ScVal, ScVal)>) -> Result<ScVal, TransferError> {
+pub(super) fn record(fields: Vec<(ScVal, ScVal)>) -> Result<ScVal, TransferError> {
     let entries: Vec<_> = fields.into_iter().map(|(key, val)| ScMapEntry { key, val }).collect();
     Ok(ScVal::Map(Some(ScMap(
         entries.try_into().map_err(|_| TransferError::InvalidInput)?,
@@ -74,11 +74,11 @@ fn rule_name() -> ScVal {
 }
 
 /// Only calls to the USDC contract.
-fn usdc_only() -> Result<ScVal, TransferError> {
+pub(super) fn usdc_only() -> Result<ScVal, TransferError> {
     Ok(vector(vec![symbol("CallContract"), ScVal::Address(usdc_contract()?)]))
 }
 
-fn policy() -> Result<ScAddress, TransferError> {
+pub(super) fn policy() -> Result<ScAddress, TransferError> {
     parse_address(network().spending_limit)
 }
 

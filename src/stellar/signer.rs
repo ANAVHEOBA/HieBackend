@@ -46,6 +46,16 @@ impl FeePayer {
         }))
     }
 
+    /// Another secret of ours, for `id`. It says nothing about the seed.
+    pub(super) fn derive(&self, purpose: &str, id: &[u8; 16]) -> [u8; 32] {
+        let inner = Sha256::new()
+            .chain_update(purpose)
+            .chain_update(self.key.to_bytes())
+            .chain_update(id)
+            .finalize();
+        Sha256::digest(inner).into()
+    }
+
     /// Signs `tx` for this network and returns the envelope plus the
     /// transaction hash (the same hash the network reports after submission).
     pub(crate) fn sign(

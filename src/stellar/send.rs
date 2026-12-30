@@ -456,6 +456,11 @@ fn unsigned_entry(
     Ok((xdr, challenge))
 }
 
+pub(super) fn read_entry(auth_entry_xdr: &str) -> Result<SorobanAuthorizationEntry, TransferError> {
+    SorobanAuthorizationEntry::from_xdr_base64(auth_entry_xdr, Limits::depth(XDR_DEPTH))
+        .map_err(|_| TransferError::InvalidInput)
+}
+
 /// Why the wallet refused, when a family member's rule is the reason. The
 /// numbers are OpenZeppelin's: `SpendingLimitExceeded`, `ContextRuleNotFound`.
 fn refusal(error: Option<&str>, events: &[ContractEventBody]) -> TransferError {
@@ -605,7 +610,7 @@ impl Mainnet {
         self.prepare_transfer_at(request, self.latest_ledger().await?)
     }
 
-    async fn latest_ledger(&self) -> Result<u32, TransferError> {
+    pub(crate) async fn latest_ledger(&self) -> Result<u32, TransferError> {
         let latest = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_latest_ledger())
             .await
             .map_err(|_| TransferError::NetworkUnavailable)?
@@ -642,9 +647,7 @@ impl Mainnet {
         assertion: &Assertion<'_>,
         rule: u32,
     ) -> Result<SorobanAuthorizationEntry, TransferError> {
-        let mut entry =
-            SorobanAuthorizationEntry::from_xdr_base64(auth_entry_xdr, Limits::depth(XDR_DEPTH))
-                .map_err(|_| TransferError::InvalidInput)?;
+        let mut entry = read_entry(auth_entry_xdr)?;
         let (_, signer) = passkey_signer(passkey, &self.deployment.verifier_address)
             .map_err(|_| TransferError::InvalidInput)?;
         passkey::attach(&mut entry, signer, assertion, rule)?;

@@ -56,7 +56,7 @@ fn invalid(code: &'static str) -> AuthError {
     AuthError::TransferInvalid(code)
 }
 
-fn mainnet(state: &AuthState) -> Result<&Mainnet, AuthError> {
+pub(super) fn mainnet(state: &AuthState) -> Result<&Mainnet, AuthError> {
     state
         .stellar
         .as_ref()
@@ -64,7 +64,7 @@ fn mainnet(state: &AuthState) -> Result<&Mainnet, AuthError> {
 }
 
 /// The passkeys that can change the wallet itself.
-async fn owner_passkeys(pool: &sqlx::PgPool, owner: Uuid) -> Result<Vec<Passkey>, AuthError> {
+pub(super) async fn owner_passkeys(pool: &sqlx::PgPool, owner: Uuid) -> Result<Vec<Passkey>, AuthError> {
     let passkeys: Vec<DbJson<Passkey>> = sqlx::query_scalar(
         "SELECT credential FROM passkeys WHERE user_id = $1 AND context_rule_id = 0",
     )
@@ -1006,7 +1006,7 @@ pub(super) async fn prepare_take(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Instant;
 
     use axum::{
@@ -1026,13 +1026,13 @@ mod tests {
     /// With the slash that the software passkey signs, unlike a browser.
     const ORIGIN: &str = "https://hie.example/";
 
-    struct Device {
+    pub(in crate::auth) struct Device {
         key: SoftPasskey,
-        passkey: Passkey,
+        pub(in crate::auth) passkey: Passkey,
     }
 
     impl Device {
-        fn new() -> Self {
+        pub(in crate::auth) fn new() -> Self {
             let origin = Url::parse(ORIGIN).unwrap();
             let webauthn = WebauthnBuilder::new("hie.example", &origin).unwrap().build().unwrap();
             let (options, state) =
@@ -1044,7 +1044,7 @@ mod tests {
         }
 
         /// Face ID on what the server sent.
-        fn approve(&mut self, options: &Value) -> Value {
+        pub(in crate::auth) fn approve(&mut self, options: &Value) -> Value {
             let mut options = options.clone();
             // Like a phone: use this device's key if the server allows it.
             let mine = URL.encode(self.passkey.cred_id());
@@ -1058,13 +1058,13 @@ mod tests {
 
     use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as URL};
 
-    struct Person {
-        id: Uuid,
+    pub(in crate::auth) struct Person {
+        pub(in crate::auth) id: Uuid,
         cookie: String,
-        wallet: String,
+        pub(in crate::auth) wallet: String,
     }
 
-    async fn person(pool: &PgPool, tag: &str, wallet: &str, device: &Device) -> Person {
+    pub(in crate::auth) async fn person(pool: &PgPool, tag: &str, wallet: &str, device: &Device) -> Person {
         let (id, token) = (Uuid::new_v4(), Uuid::new_v4());
         sqlx::query("INSERT INTO users (id, google_subject, username) VALUES ($1, $2, $3)")
             .bind(id).bind(id.to_string()).bind(tag).execute(pool).await.unwrap();
@@ -1083,7 +1083,7 @@ mod tests {
             .execute(pool).await.unwrap();
     }
 
-    async fn call(app: &Router, who: &Person, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    pub(in crate::auth) async fn call(app: &Router, who: &Person, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         let started = Instant::now();
         let request = Request::builder().method(method).uri(path)
             .header(header::ORIGIN, ORIGIN)
@@ -1100,15 +1100,15 @@ mod tests {
         (status, answer)
     }
 
-    fn wallet(seed: u8) -> String {
+    pub(in crate::auth) fn wallet(seed: u8) -> String {
         stellar_xdr::ContractId(stellar_xdr::Hash([seed; 32])).to_string()
     }
 
-    fn app(pool: &PgPool, stellar: Option<Mainnet>) -> Router {
+    pub(in crate::auth) fn app(pool: &PgPool, stellar: Option<Mainnet>) -> Router {
         super::super::routes::router(auth(pool, stellar))
     }
 
-    fn auth(pool: &PgPool, stellar: Option<Mainnet>) -> AuthState {
+    pub(in crate::auth) fn auth(pool: &PgPool, stellar: Option<Mainnet>) -> AuthState {
         let webauthn = WebauthnBuilder::new("hie.example", &Url::parse(ORIGIN).unwrap()).unwrap().build().unwrap();
         AuthState {
             service: super::super::service::AuthService::new(pool.clone(), webauthn),
