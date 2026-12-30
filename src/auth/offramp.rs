@@ -2432,6 +2432,7 @@ pub(super) async fn broadcast_approved(
 
     let mut last = TransferError::Rejected;
     for _ in 0..crate::stellar::SUBMIT_ATTEMPTS {
+        let _turn = mainnet.turn().await.map_err(not_sent)?;
         let (transaction, hash) = mainnet
             .sponsor_transfer(request, entry.clone())
             .await

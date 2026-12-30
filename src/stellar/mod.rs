@@ -46,6 +46,8 @@ pub(crate) struct Mainnet {
     deployment: Deployment,
     pub(crate) source_account: Option<String>,
     fee_payer: Option<Arc<signer::FeePayer>>,
+    /// See `Mainnet::turn`.
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Serialize)]
@@ -128,6 +130,7 @@ impl Mainnet {
             deployment: Deployment::mainnet()?,
             source_account,
             fee_payer,
+            turn: Arc::default(),
         })
     }
 

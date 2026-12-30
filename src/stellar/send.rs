@@ -47,6 +47,8 @@ const SUBMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSFER_TTL_SECONDS: i64 = 60;
 /// Ledgers close about every 5 seconds; look often so the answer is quick.
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// How long a payment may wait behind others.
+const TURN_WITHIN: Duration = Duration::from_secs(40);
 /// Offer the same transaction again this often until it lands.
 const RESEND_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -544,6 +546,21 @@ async fn watch(
 }
 
 impl Mainnet {
+    /// Wait to be the one paying from Hie's account. Hold it from sponsoring a
+    /// transaction until its result.
+    ///
+    /// The network takes one transaction per account per ledger, in number
+    /// order. Two built at once get the same number: one lands, and the other
+    /// can only be waited out, which takes minutes.
+    ///
+    /// The wait is limited so that a payment never goes out after the
+    /// reconcilers have given up on it. An error means nothing was sent.
+    pub(crate) async fn turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, TransferError> {
+        tokio::time::timeout(TURN_WITHIN, self.turn.lock())
+            .await
+            .map_err(|_| TransferError::NetworkUnavailable)
+    }
+
     /// Build the unsigned authorization for `request`. Returns it as base64 XDR
     /// (to be stored with the order) and the challenge the passkey must sign.
     pub(crate) async fn prepare_transfer(
