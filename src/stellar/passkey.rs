@@ -89,30 +89,53 @@ fn digest(account: &ScAddress, payload: &[u8; 32]) -> Result<[u8; 32], TransferE
     Ok(Sha256::digest(xdr(&preimage)?).into())
 }
 
-/// Attach the assertion to `entry` as the wallet's `AuthPayload`.
+/// Attach a single signer's assertion to `entry` as the wallet's `AuthPayload`.
 pub(crate) fn attach(
     entry: &mut SorobanAuthorizationEntry,
     signer: ScVal,
     assertion: &Assertion<'_>,
 ) -> Result<(), TransferError> {
-    // The host only accepts a compact low-S signature.
-    let signature = P256Signature::from_der(assertion.signature_der)
-        .map_err(|_| TransferError::InvalidInput)?
-        .normalize_s();
-    let sig_data = record(vec![
-        ("authenticator_data", bytes(assertion.authenticator_data)?),
-        ("client_data", bytes(assertion.client_data_json)?),
-        ("signature", bytes(&signature.to_bytes())?),
-    ])?;
+    attach_signers(entry, &[(signer, assertion)])
+}
+
+/// Attach one or more signers' assertions to `entry`. A rule with no policy is
+/// n-of-n, so a management call against the default rule once it holds two
+/// signers must carry both signatures. All signers sign the same challenge
+/// (`challenge` depends on the invocation and rule, not on the signer).
+pub(crate) fn attach_signers(
+    entry: &mut SorobanAuthorizationEntry,
+    signers: &[(ScVal, &Assertion<'_>)],
+) -> Result<(), TransferError> {
+    let mut entries: Vec<(ScVal, ScVal)> = Vec::with_capacity(signers.len());
+    for (signer, assertion) in signers {
+        // The host only accepts a compact low-S signature.
+        let signature = P256Signature::from_der(assertion.signature_der)
+            .map_err(|_| TransferError::InvalidInput)?
+            .normalize_s();
+        let sig_data = record(vec![
+            ("authenticator_data", bytes(assertion.authenticator_data)?),
+            ("client_data", bytes(assertion.client_data_json)?),
+            ("signature", bytes(&signature.to_bytes())?),
+        ])?;
+        entries.push((signer.clone(), bytes(&xdr(&sig_data)?)?));
+    }
+    // A Soroban map must have keys in ascending XDR order, or the host rejects it.
+    entries.sort_by(|a, b| sort_key(&a.0).cmp(&sort_key(&b.0)));
     let auth_payload = record(vec![
         ("context_rule_ids", rule_ids()),
-        ("signers", map(vec![(signer, bytes(&xdr(&sig_data)?)?)])?),
+        ("signers", map(entries)?),
     ])?;
     let SorobanCredentials::Address(credentials) = &mut entry.credentials else {
         return Err(TransferError::AuthMismatch);
     };
     credentials.signature = auth_payload;
     Ok(())
+}
+
+/// A map key's canonical ordering is its XDR encoding; fall back to empty on the
+/// (unreachable) encode error so the comparator stays total.
+fn sort_key(value: &ScVal) -> Vec<u8> {
+    xdr(value).unwrap_or_default()
 }
 
 #[cfg(test)]

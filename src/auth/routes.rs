@@ -10,7 +10,8 @@ use std::sync::Arc;
 use super::{
     pin,
     controller::{self, AuthState},
-    deposits, google, linq, offramp, passkey_login, session, username, wallet, wallet_access,
+    deposits, google, linq, offramp, passkey_login, reconfig, session, username, wallet,
+    wallet_access,
 };
 
 pub(super) fn router(state: AuthState) -> Router {
@@ -115,6 +116,8 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/wallet/stellar/deploy", post(wallet::deploy))
         .route("/wallet/signers/prepare", post(wallet::prepare_add_signer))
         .route("/wallet/signers", post(wallet::add_signer))
+        .route("/wallet/reconfig/prepare", post(reconfig::prepare))
+        .route("/wallet/reconfig/sign", post(reconfig::sign))
         .layer(middleware::map_response(no_store))
         .with_state(state)
 }
