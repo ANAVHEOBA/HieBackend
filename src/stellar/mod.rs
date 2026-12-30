@@ -8,7 +8,7 @@ mod wallet;
 pub(crate) use cctp::FORWARDER;
 pub(crate) use passkey::Assertion;
 pub(crate) use send::{
-    RecipientCheck, SUBMIT_ATTEMPTS, is_address, TransferError, TransferRequest, transfer_challenge, usdc_base_units,
+    Fate, PaymentMemo, RecipientCheck, SUBMIT_ATTEMPTS, is_address, split_muxed, TransferError, TransferRequest, transfer_challenge, usdc_base_units,
 };
 pub(crate) use wallet::{PreparedWallet, VerifiedWallet, WalletError, is_wallet_passkey};
 

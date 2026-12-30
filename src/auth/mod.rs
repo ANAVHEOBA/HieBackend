@@ -3,6 +3,7 @@ mod crud;
 mod crypto;
 mod deposits;
 mod error;
+mod forward;
 mod google;
 mod linq;
 mod models;

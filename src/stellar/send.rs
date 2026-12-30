@@ -17,7 +17,7 @@ use stellar_xdr::{
     ContractIdPreimage, DiagnosticEvent, Hash, HashIdPreimage, HashIdPreimageContractId, HostFunction, Int128Parts,
     InvokeContractArgs, InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyAccount,
     LedgerKeyContractData, LedgerKeyData, LedgerKeyTrustLine,
-    Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ReadXdr,
+    Limits, Memo, MuxedAccount, MuxedAccountMed25519, Operation, OperationBody, PaymentOp, Preconditions, PublicKey, ReadXdr,
     ScAddress, ScMap, ScString, ScSymbol, ScVal, SequenceNumber, SorobanAuthorizationEntry,
     SorobanAuthorizedFunction, SorobanAddressCredentials, SorobanAuthorizedInvocation,
     SorobanCredentials, SorobanTransactionData, String64, TimeBounds,
@@ -62,6 +62,12 @@ const AUTH_TTL_LEDGERS: u32 = 150;
 /// The fee payer is shared, so another transaction can take our sequence
 /// number between building and sending. That is a clean refusal: try again.
 pub(crate) const SUBMIT_ATTEMPTS: usize = 3;
+/// How far past its expiry a transaction must be before "not seen" counts as
+/// "never landed". Generous: a server can run behind.
+const EXPIRY_MARGIN_SECONDS: i64 = 180;
+/// Servers forget transactions after about a day. Past this, not being seen
+/// proves nothing.
+const FORGOTTEN_AFTER_SECONDS: i64 = 12 * 60 * 60;
 
 #[derive(Debug)]
 pub(crate) enum TransferError {
@@ -183,6 +189,48 @@ fn parse_address(value: &str) -> Result<ScAddress, TransferError> {
 /// Whether this is a wallet (`G…`) or contract (`C…`) address, checksum and all.
 pub(crate) fn is_address(value: &str) -> bool {
     parse_address(value).is_ok()
+}
+
+/// The `G…` address and number inside an `M…` address.
+pub(crate) fn split_muxed(value: &str) -> Option<(String, u64)> {
+    match value.parse::<MuxedAccount>().ok()? {
+        MuxedAccount::MuxedEd25519(muxed) => Some((
+            AccountId(PublicKey::PublicKeyTypeEd25519(muxed.ed25519)).to_string(),
+            muxed.id,
+        )),
+        MuxedAccount::Ed25519(_) => None,
+    }
+}
+
+/// How an exchange knows whose deposit it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PaymentMemo {
+    Text(String),
+    Id(u64),
+    /// Part of the address (`M…`) instead of a memo beside it.
+    Muxed(u64),
+}
+
+impl PaymentMemo {
+    pub(crate) fn parse(memo: &str, kind: &str) -> Option<Self> {
+        match kind {
+            "text" => (1..=28)
+                .contains(&memo.len())
+                .then(|| Self::Text(memo.to_owned())),
+            "id" => memo.parse().ok().map(Self::Id),
+            "muxed" => memo.parse().ok().map(Self::Muxed),
+            _ => None,
+        }
+    }
+}
+
+/// What became of a transaction we stored before broadcasting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Fate {
+    Landed,
+    /// It failed, or expired without landing. It can never move money now.
+    Dead,
+    Unknown,
 }
 
 /// Can an address be sent USDC?
@@ -393,6 +441,68 @@ pub(crate) fn transfer_challenge(auth_entry_xdr: &str) -> Result<[u8; 32], Trans
         SorobanAuthorizationEntry::from_xdr_base64(auth_entry_xdr, Limits::depth(XDR_DEPTH))
             .map_err(|_| TransferError::InvalidInput)?;
     passkey::challenge(&entry)
+}
+
+fn memo_payment(
+    source: &str,
+    sequence: i64,
+    expires: i64,
+    destination: &str,
+    amount: i64,
+    memo: PaymentMemo,
+) -> Result<Transaction, TransferError> {
+    let key = |address: &str| {
+        address
+            .parse::<AccountId>()
+            .map(|account| {
+                let PublicKey::PublicKeyTypeEd25519(key) = account.0;
+                key
+            })
+            .map_err(|_| TransferError::InvalidInput)
+    };
+    if amount <= 0 {
+        return Err(TransferError::InvalidInput);
+    }
+    let to = key(destination)?;
+    let (destination, memo) = match memo {
+        PaymentMemo::Muxed(id) => (
+            MuxedAccount::MuxedEd25519(MuxedAccountMed25519 { id, ed25519: to }),
+            Memo::None,
+        ),
+        PaymentMemo::Id(id) => (MuxedAccount::Ed25519(to), Memo::Id(id)),
+        PaymentMemo::Text(text) => (
+            MuxedAccount::Ed25519(to),
+            Memo::Text(
+                text.as_str()
+                    .try_into()
+                    .map_err(|_| TransferError::InvalidInput)?,
+            ),
+        ),
+    };
+    Ok(Transaction {
+        source_account: MuxedAccount::Ed25519(key(source)?),
+        seq_num: SequenceNumber(sequence),
+        fee: INCLUSION_FEE,
+        cond: Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(expires as u64),
+        }),
+        memo,
+        operations: vec![Operation {
+            source_account: None,
+            body: OperationBody::Payment(PaymentOp {
+                destination,
+                asset: Asset::CreditAlphanum4(AlphaNum4 {
+                    asset_code: AssetCode4(*b"USDC"),
+                    issuer: USDC_ISSUER.parse().map_err(|_| TransferError::InvalidInput)?,
+                }),
+                amount,
+            }),
+        }]
+        .try_into()
+        .expect("one operation"),
+        ext: TransactionExt::V0,
+    })
 }
 
 /// Follow one transaction on one server until it lands (true) or fails (false).
@@ -668,6 +778,74 @@ impl Mainnet {
         })
     }
 
+    /// Whether a stored transaction landed, can still land, or never will.
+    pub(crate) async fn transaction_fate(&self, hash: &str, expires: i64) -> Fate {
+        match self.transfer_outcome(hash).await {
+            Ok(Some(true)) => return Fate::Landed,
+            Ok(Some(false)) => return Fate::Dead,
+            Ok(None) => {}
+            Err(_) => return Fate::Unknown,
+        }
+        // Not seen. That only proves something once it is well past its expiry,
+        // while servers still remember that far back, and if a second server
+        // hasn't seen it either.
+        let age = OffsetDateTime::now_utc().unix_timestamp() - expires;
+        if age > FORGOTTEN_AFTER_SECONDS {
+            tracing::error!(%hash, "too old to look up; needs checking by hand");
+            return Fate::Unknown;
+        }
+        if age < EXPIRY_MARGIN_SECONDS {
+            return Fate::Unknown;
+        }
+        let Ok(hash) = hash.parse::<Hash>() else {
+            return Fate::Unknown;
+        };
+        let mut agreed = false;
+        for mirror in &self.mirrors {
+            let seen = tokio::time::timeout(RPC_TIMEOUT, mirror.get_transaction(&hash)).await;
+            if let Ok(Ok(result)) = seen {
+                match result.status.as_str() {
+                    "SUCCESS" => return Fate::Landed,
+                    "NOT_FOUND" => agreed = true,
+                    _ => return Fate::Unknown,
+                }
+            }
+        }
+        if agreed { Fate::Dead } else { Fate::Unknown }
+    }
+
+    /// An ordinary Stellar payment of USDC from Hie's account, with a memo: what
+    /// every exchange watches for. Returns the signed transaction, its hash and
+    /// when it expires. Nothing is sent.
+    pub(crate) async fn build_memo_payment(
+        &self,
+        destination: &str,
+        amount: i64,
+        memo: PaymentMemo,
+    ) -> Result<(TransactionEnvelope, String, i64), TransferError> {
+        let fee_payer = self
+            .fee_payer
+            .as_ref()
+            .ok_or(TransferError::SigningUnavailable)?;
+        let source = self
+            .source_account
+            .as_deref()
+            .ok_or(TransferError::SigningUnavailable)?;
+        let account = tokio::time::timeout(RPC_TIMEOUT, self.rpc.get_account(source))
+            .await
+            .map_err(|_| TransferError::NetworkUnavailable)?
+            .map_err(rpc_error)?;
+        let sequence = account
+            .seq_num
+            .0
+            .checked_add(1)
+            .ok_or(TransferError::NetworkUnavailable)?;
+        let expires = OffsetDateTime::now_utc().unix_timestamp() + TRANSFER_TTL_SECONDS;
+        let tx = memo_payment(source, sequence, expires, destination, amount, memo)?;
+        let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
+        Ok((signed, hash.to_string(), expires))
+    }
+
     /// Forward USDC from the treasury (our classic source account) to a user's
     /// smart-wallet contract — the onramp settlement leg, since Linq pays out to
     /// the treasury G-account, not the user's C-contract. The treasury is the
@@ -678,6 +856,28 @@ impl Mainnet {
         destination: &str,
         amount: i128,
     ) -> Result<String, TransferError> {
+        let (signed, hash, _) = self.build_treasury_transfer(destination, amount).await?;
+        let submitted = tokio::time::timeout(
+            SUBMISSION_TIMEOUT,
+            self.rpc.send_transaction_polling(&signed),
+        )
+        .await
+        .map_err(|_| TransferError::NetworkUnavailable)?
+        .map_err(rpc_error)?;
+        if submitted.status != "SUCCESS" {
+            tracing::warn!(status = %submitted.status, "treasury transfer did not land");
+            return Err(TransferError::NotConfirmed);
+        }
+        Ok(hash)
+    }
+
+    /// The signed treasury transfer, its hash and when it expires. Nothing is
+    /// sent.
+    pub(crate) async fn build_treasury_transfer(
+        &self,
+        destination: &str,
+        amount: i128,
+    ) -> Result<(TransactionEnvelope, String, i64), TransferError> {
         let fee_payer = self
             .fee_payer
             .as_ref()
@@ -729,7 +929,7 @@ impl Mainnet {
             }),
         };
 
-        tokio::time::timeout(RPC_TIMEOUT + SUBMISSION_TIMEOUT, async {
+        tokio::time::timeout(RPC_TIMEOUT * 2, async {
             let account = self.rpc.get_account(source).await.map_err(rpc_error)?;
             let sequence = account
                 .seq_num
@@ -777,16 +977,7 @@ impl Mainnet {
                 .ok_or(TransferError::Rejected)?;
 
             let (signed, hash) = fee_payer.sign(tx).map_err(|_| TransferError::Rejected)?;
-            let submitted = self
-                .rpc
-                .send_transaction_polling(&signed)
-                .await
-                .map_err(rpc_error)?;
-            if submitted.status != "SUCCESS" {
-                tracing::warn!(status = %submitted.status, "treasury transfer did not land");
-                return Err(TransferError::NotConfirmed);
-            }
-            Ok(hash.to_string())
+            Ok((signed, hash.to_string(), expires_at))
         })
         .await
         .map_err(|_| TransferError::NetworkUnavailable)?
@@ -853,8 +1044,8 @@ impl Mainnet {
         }
         Ok(match (exists, memo, usdc) {
             (false, ..) => RecipientCheck::NotActive,
-            (_, true, _) => RecipientCheck::NeedsMemo,
             (_, _, false) => RecipientCheck::NoUsdc,
+            (_, true, _) => RecipientCheck::NeedsMemo,
             _ => RecipientCheck::Ready,
         })
     }
@@ -1521,6 +1712,35 @@ mod tests {
         assert_eq!(usdc_base_units("abc"), None);
         assert_eq!(usdc_base_units("0"), None); // must be > 0
         assert_eq!(usdc_base_units(""), None);
+    }
+
+    #[test]
+    fn a_memo_payment_says_exactly_what_the_user_asked_for() {
+        let to = AccountId(PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256([7; 32])));
+        let address = to.to_string();
+        let build = |memo| memo_payment(USDC_ISSUER, 5, 1000, &address, 25_000_000, memo).unwrap();
+        let payment = |tx: &Transaction| match &tx.operations[0].body {
+            OperationBody::Payment(op) => op.clone(),
+            _ => panic!("not a payment"),
+        };
+
+        let text = build(PaymentMemo::parse("abc-123", "text").unwrap());
+        assert_eq!(text.memo, Memo::Text("abc-123".try_into().unwrap()));
+        assert_eq!((text.operations.len(), payment(&text).amount), (1, 25_000_000));
+        assert_eq!(payment(&text).destination.to_string(), address);
+        let id = build(PaymentMemo::parse("18446744073709551615", "id").unwrap());
+        assert_eq!(id.memo, Memo::Id(u64::MAX));
+
+        let muxed = build(PaymentMemo::Muxed(42));
+        assert_eq!(muxed.memo, Memo::None);
+        let m_address = payment(&muxed).destination.to_string();
+        assert!(m_address.starts_with('M'));
+        assert_eq!(split_muxed(&m_address), Some((address.clone(), 42)));
+        assert_eq!(split_muxed(&address), None);
+
+        assert_eq!(PaymentMemo::parse(&"x".repeat(29), "text"), None);
+        assert_eq!(PaymentMemo::parse("18446744073709551616", "id"), None);
+        assert_eq!(PaymentMemo::parse("12a", "id"), None);
     }
 
     #[test]

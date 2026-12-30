@@ -236,7 +236,7 @@ async fn an_address_is_checked_before_it_can_be_paid(pool: PgPool) {
 
     assert_eq!(get(&app, None, &path(&theirs)).await.0, StatusCode::UNAUTHORIZED);
     let (status, found) = get(&app, Some(&ada), &path(&theirs)).await;
-    assert_eq!((status, found), (StatusCode::OK, json!({ "address": theirs, "tag": "bola" })));
+    assert_eq!((status, found), (StatusCode::OK, json!({ "address": theirs, "tag": "bola", "memo_required": false, "muxed_id": null })));
 
     // One wrong letter.
     let swapped = if theirs.ends_with('A') { 'B' } else { 'A' };
@@ -296,7 +296,7 @@ async fn saved_addresses_are_private_and_renamed_not_repeated(pool: PgPool) {
     }
 
     let (_, list) = get(&app, Some(&ada), "/crypto/saved-addresses").await;
-    assert_eq!(list, json!([{ "id": saved["id"], "address": contract(3), "label": "Savings" }]));
+    assert_eq!(list, json!([{ "id": saved["id"], "address": contract(3), "memo": "", "memo_type": "", "label": "Savings" }]));
     assert_eq!(get(&app, Some(&bola), "/crypto/saved-addresses").await.1, json!([]));
 
     let path = format!("/crypto/saved-addresses/{}", saved["id"].as_str().unwrap());
@@ -304,4 +304,73 @@ async fn saved_addresses_are_private_and_renamed_not_repeated(pool: PgPool) {
     assert_eq!(get(&app, Some(&ada), "/crypto/saved-addresses").await.1.as_array().unwrap().len(), 1);
     assert_eq!(call(&app, Some(&ada), Request::delete(&path), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(get(&app, Some(&ada), "/crypto/saved-addresses").await.1, json!([]));
+}
+
+/// A made-up exchange: its `G…` address, and its `M…` address for customer 42.
+fn exchange() -> (String, String) {
+    use stellar_xdr::{AccountId, MuxedAccountMed25519, PublicKey, Uint256};
+    let key = Uint256([9; 32]);
+    (
+        AccountId(PublicKey::PublicKeyTypeEd25519(key.clone())).to_string(),
+        MuxedAccountMed25519 { id: 42, ed25519: key }.to_string(),
+    )
+}
+
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn a_wrong_memo_is_refused_before_anything_is_signed(pool: PgPool) {
+    let app = app(&pool);
+    let ada = user(&pool, "ada", "Ada").await;
+    let (g, m) = exchange();
+    for (address, memo, kind, code) in [
+        (g.clone(), "this memo is far too long to fit", "text", "memo_invalid"),
+        (g.clone(), "12a", "id", "memo_invalid"),
+        (g.clone(), "12", "hash", "memo_invalid"),
+        (m, "43", "id", "memo_invalid"),
+        (contract(5), "12", "id", "memo_not_supported"),
+    ] {
+        let body = json!({ "address": address, "amount_usdc": "1", "memo": memo, "memo_type": kind });
+        let (_, answer) = call(&app, Some(&ada), Request::post("/crypto/intents"), Some(body)).await;
+        assert_eq!(answer["error"], code, "{memo} {kind}");
+    }
+}
+
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn one_exchange_can_be_saved_with_several_memos(pool: PgPool) {
+    let app = app(&pool);
+    let ada = user(&pool, "ada", "Ada").await;
+    let (g, m) = exchange();
+    for body in [
+        json!({ "address": g, "memo": "7", "memo_type": "id", "label": "Mine" }),
+        json!({ "address": g, "memo": "8", "memo_type": "text", "label": "Friend" }),
+        json!({ "address": m, "label": "Kraken" }),
+    ] {
+        let (status, _) = call(&app, Some(&ada), Request::post("/crypto/saved-addresses"), Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (_, list) = get(&app, Some(&ada), "/crypto/saved-addresses").await;
+    let mut seen: Vec<_> = list.as_array().unwrap().iter()
+        .map(|s| (s["label"].as_str().unwrap(), s["memo"].as_str().unwrap(), s["memo_type"].as_str().unwrap()))
+        .collect();
+    seen.sort();
+    assert_eq!(seen, [("Friend", "8", "text"), ("Kraken", "42", "muxed"), ("Mine", "7", "id")]);
+}
+
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn a_memo_payment_is_sent_only_when_the_exchange_has_it(pool: PgPool) {
+    let app = app(&pool);
+    let ada = user(&pool, "ada", "Ada").await;
+    let bola = user(&pool, "bola", "Bola").await;
+    let id = payment(&pool, &ada, &bola, "sent", "1 minute").await;
+    let set = |sql: &'static str| sqlx::query(sql).bind(id).execute(&pool);
+    set("UPDATE hie_transfers SET recipient_id = NULL, recipient_wallet = 'GEX', memo = '7',
+         memo_type = 'id', via_wallet = 'GHIE', claimed_at = now() WHERE id = $1").await.unwrap();
+    let path = format!("/transfers/{id}");
+
+    let (_, view) = get(&app, Some(&ada), &path).await;
+    assert_eq!((&view["state"], &view["memo"], &view["tx_hash"]), (&json!("sending"), &json!("7"), &Value::Null));
+    set("UPDATE hie_transfers SET forward_hash = 'f00d' WHERE id = $1").await.unwrap();
+    let (_, view) = get(&app, Some(&ada), &path).await;
+    assert_eq!((&view["state"], &view["tx_hash"]), (&json!("sent"), &json!("f00d")));
+    set("UPDATE hie_transfers SET refunding = true WHERE id = $1").await.unwrap();
+    assert_eq!(get(&app, Some(&ada), &path).await.1["state"], "returned");
 }

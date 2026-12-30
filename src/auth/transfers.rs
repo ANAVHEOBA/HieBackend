@@ -22,6 +22,7 @@ use webauthn_rs::prelude::PublicKeyCredential;
 use super::{
     controller::AuthState,
     error::AuthError,
+    forward,
     offramp::{
         SendFailure, broadcast_approved, check_assertion, passkey_request, user_passkey_by_cred,
         user_passkeys,
@@ -52,6 +53,9 @@ pub(super) struct Recipient {
     /// None for a wallet outside Hie.
     pub(super) id: Option<Uuid>,
     pub(super) wallet: String,
+    /// For an exchange, with how it is written: 'text', 'id' or 'muxed'.
+    pub(super) memo: Option<String>,
+    pub(super) memo_type: Option<String>,
 }
 
 fn clean_tag(tag: &str) -> &str {
@@ -133,6 +137,8 @@ enum SendState {
     Unsent,
     Sending,
     Sent,
+    /// The exchange couldn't be paid, and the money is back.
+    Returned,
 }
 
 #[derive(sqlx::FromRow)]
@@ -141,6 +147,8 @@ struct TransferRow {
     sent_by_me: bool,
     tag: Option<String>,
     address: Option<String>,
+    memo: Option<String>,
+    returned: bool,
     amount_units: i64,
     note: Option<String>,
     category: Option<String>,
@@ -158,6 +166,7 @@ pub(super) struct TransferView {
     tag: Option<String>,
     /// The wallet paid, when it is outside Hie.
     address: Option<String>,
+    memo: Option<String>,
     amount_usdc: String,
     note: Option<String>,
     category: Option<String>,
@@ -171,12 +180,14 @@ impl From<TransferRow> for TransferView {
             id: row.id,
             direction: if row.sent_by_me { "sent" } else { "received" },
             state: match (&row.tx_hash, row.claimed) {
+                (Some(_), _) if row.returned => SendState::Returned,
                 (Some(_), _) => SendState::Sent,
                 (None, true) => SendState::Sending,
                 (None, false) => SendState::Unsent,
             },
             tag: row.tag,
             address: row.address,
+            memo: row.memo,
             amount_usdc: format_usdc(row.amount_units.into()),
             note: row.note,
             category: row.category,
@@ -195,7 +206,9 @@ macro_rules! visible_transfers {
                     CASE WHEN t.recipient_id IS NULL THEN t.recipient_wallet END AS address,
                     t.amount_units, t.note,
                     CASE WHEN t.sender_id = $1 THEN t.category END AS category,
-                    t.tx_hash, t.claimed_at IS NOT NULL AS claimed,
+                    t.memo, t.refunding AS returned,
+                    CASE WHEN t.via_wallet IS NULL THEN t.tx_hash ELSE t.forward_hash END AS tx_hash,
+                    t.claimed_at IS NOT NULL AS claimed,
                     extract(epoch FROM coalesce(t.sent_at, t.created_at))::bigint AS created_at_unix
              FROM hie_transfers t
              LEFT JOIN users u ON u.id = CASE WHEN t.sender_id = $1 THEN t.recipient_id ELSE t.sender_id END
@@ -327,7 +340,8 @@ pub(super) async fn prepare(
         return Err(AuthError::TransferInvalid("own_tag"));
     }
     let to: Recipient = sqlx::query_as(
-        "SELECT u.id, w.contract_address AS wallet FROM users u
+        "SELECT u.id, w.contract_address AS wallet, NULL::text AS memo, NULL::text AS memo_type
+         FROM users u
          JOIN stellar_wallets w ON w.user_id = u.id
          WHERE lower(u.username) = lower($1)",
     )
@@ -374,10 +388,17 @@ pub(super) async fn prepare_to(
     if balance < units {
         return Err(AuthError::TransferInvalid("insufficient_balance"));
     }
+    // A smart wallet's payment can't carry a memo, so Hie's account passes it on.
+    let via = match &to.memo {
+        Some(_) => Some(mainnet.source_account.clone().ok_or(AuthError::Transfer(
+            TransferError::SigningUnavailable,
+        ))?),
+        None => None,
+    };
     let (auth_xdr, challenge) = mainnet
         .prepare_transfer(&TransferRequest {
             wallet_contract: &wallet,
-            destination: &to.wallet,
+            destination: via.as_deref().unwrap_or(&to.wallet),
             amount: units,
         })
         .await
@@ -387,8 +408,8 @@ pub(super) async fn prepare_to(
     sqlx::query(
         "INSERT INTO hie_transfers
            (id, sender_id, recipient_id, sender_wallet, recipient_wallet, amount_units,
-            note, category, auth_xdr)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            note, category, auth_xdr, memo, memo_type, via_wallet)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(id)
     .bind(user.user_id)
@@ -399,6 +420,9 @@ pub(super) async fn prepare_to(
     .bind(&note)
     .bind(&category)
     .bind(&auth_xdr)
+    .bind(&to.memo)
+    .bind(&to.memo_type)
+    .bind(&via)
     .execute(&state.pool)
     .await?;
 
@@ -416,7 +440,8 @@ pub(super) struct SendRequest {
 #[derive(sqlx::FromRow)]
 struct Pending {
     sender_wallet: String,
-    recipient_wallet: String,
+    /// Where the approved transfer goes: Hie's account when there is a memo.
+    pays: String,
     amount_units: i64,
     auth_xdr: String,
     settled: bool,
@@ -440,7 +465,7 @@ pub(super) async fn send(
         .ok_or(AuthError::AppSessionRequired)?
         .user_id;
     let pending: Pending = sqlx::query_as(
-        "SELECT sender_wallet, recipient_wallet, amount_units, auth_xdr,
+        "SELECT sender_wallet, coalesce(via_wallet, recipient_wallet) AS pays, amount_units, auth_xdr,
                 (claimed_at IS NOT NULL OR tx_hash IS NOT NULL) AS settled,
                 created_at < now() - interval '10 minutes' AS expired
          FROM hie_transfers WHERE id = $1 AND sender_id = $2",
@@ -478,7 +503,7 @@ pub(super) async fn send(
             tokio::spawn(async move {
                 let request = TransferRequest {
                     wallet_contract: &pending.sender_wallet,
-                    destination: &pending.recipient_wallet,
+                    destination: &pending.pays,
                     amount: pending.amount_units.into(),
                 };
                 let sent = broadcast_approved(
@@ -492,7 +517,13 @@ pub(super) async fn send(
                 )
                 .await;
                 match sent {
-                    Ok(hash) => mark_sent(&state.pool, id, &hash).await,
+                    Ok(hash) => {
+                        mark_sent(&state.pool, id, &hash).await?;
+                        if let Some(stellar) = &state.stellar {
+                            forward::advance(&state.pool, stellar, id).await?;
+                        }
+                        Ok(())
+                    }
                     Err(SendFailure::Unknown) => {
                         tracing::warn!(transfer = %id, "result unknown; left to the reconciler");
                         Ok(())
@@ -546,9 +577,23 @@ pub(super) fn spawn_reconciler(state: Arc<AuthState>) {
             if let Err(AuthError::Storage(error)) = reconcile(&state).await {
                 tracing::warn!(%error, "tag payment reconcile failed");
             }
+            if let Err(error) = forward_held(&state).await {
+                tracing::warn!(%error, "passing on payments with a memo failed");
+            }
             tokio::time::sleep(RECONCILE_INTERVAL).await;
         }
     });
+}
+
+/// Finishes the second step of payments a restart or a quiet network cut short.
+async fn forward_held(state: &AuthState) -> Result<(), sqlx::Error> {
+    let Some(stellar) = state.stellar.as_ref() else {
+        return Ok(());
+    };
+    for id in forward::held(&state.pool).await? {
+        forward::advance(&state.pool, stellar, id).await?;
+    }
+    Ok(())
 }
 
 async fn reconcile(state: &AuthState) -> Result<(), AuthError> {
