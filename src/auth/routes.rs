@@ -140,8 +140,6 @@ pub(super) fn router(state: AuthState) -> Router {
         .route("/wallet/stellar/prepare", post(wallet::prepare))
         .route("/wallet/stellar/confirm", post(wallet::confirm))
         .route("/wallet/stellar/deploy", post(wallet::deploy))
-        .route("/wallet/signers/prepare", post(wallet::prepare_add_signer))
-        .route("/wallet/signers", post(wallet::add_signer))
         .route("/wallet/reconfig/prepare", post(reconfig::prepare))
         .route("/wallet/reconfig/sign", post(reconfig::sign))
         .layer(middleware::map_response(no_store))
