@@ -126,7 +126,8 @@ impl OrderState {
                     Self::Initiated
                 }
             }
-            "completed" | "success" | "successful" | "paid" => Self::Completed,
+            "completed" | "success" | "successful" | "paid" | "settled"
+            | "settled in treasury" => Self::Completed,
             "failed" | "error" | "cancelled" | "canceled" => Self::Failed,
             "expired" => Self::Expired,
             // A completed fiat refund is terminal and not a success.
@@ -135,6 +136,15 @@ impl OrderState {
             | "crypto confirmed" => Self::Processing,
             // onramp emits "processing: in crypto queue", "processing: sending crypto", etc.
             other if other.starts_with("processing") => Self::Processing,
+            // Linq's offramp terminal success is "Settled in treasury"; match the
+            // whole family so a reworded variant ("settled to treasury", …) still
+            // completes instead of freezing the order on Unknown.
+            other if other.contains("settled") => Self::Completed,
+            // "timeout: no deposit received": the crypto leg never reached Linq, so
+            // the order is dead. The timeout / no-deposit family is terminal.
+            other if other.starts_with("timeout") || other.contains("no deposit") => {
+                Self::Expired
+            }
             other if other.contains("refund") || other.contains("revers") => Self::Refunded,
             _ => Self::Unknown,
         }
@@ -3209,4 +3219,32 @@ pub(super) async fn receipt_onramp(
         }
     }
     Ok(Json(receipt))
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::OrderState;
+
+    /// Regression: Linq's real terminal strings must resolve an order instead of
+    /// freezing it on `Unknown` (which `should_advance` refuses), which had left
+    /// settled withdrawals stuck showing "processing".
+    #[test]
+    fn linq_terminal_strings_resolve() {
+        assert!(matches!(
+            OrderState::derive("Settled in treasury", false),
+            OrderState::Completed
+        ));
+        assert!(matches!(OrderState::derive("settled", false), OrderState::Completed));
+        assert!(matches!(
+            OrderState::derive("timeout: no deposit received", false),
+            OrderState::Expired
+        ));
+        // In-flight and previously-known strings keep their meaning.
+        assert!(matches!(
+            OrderState::derive("processing: in order queue", false),
+            OrderState::Processing
+        ));
+        assert!(matches!(OrderState::derive("completed", false), OrderState::Completed));
+        assert!(matches!(OrderState::derive("failed", false), OrderState::Failed));
+    }
 }
