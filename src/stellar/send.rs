@@ -268,12 +268,12 @@ pub(super) fn i128_scval(amount: i128) -> ScVal {
     })
 }
 
-fn transfer_symbol() -> ScSymbol {
+pub(super) fn transfer_symbol() -> ScSymbol {
     ScSymbol("transfer".try_into().expect("short symbol"))
 }
 
 /// Build the canonical `USDC.transfer(from, to, amount)` arguments.
-fn transfer_args(from: &ScAddress, to: &ScAddress, amount: i128) -> [ScVal; 3] {
+pub(super) fn transfer_args(from: &ScAddress, to: &ScAddress, amount: i128) -> [ScVal; 3] {
     [
         ScVal::Address(from.clone()),
         ScVal::Address(to.clone()),
@@ -365,22 +365,26 @@ fn add_context_rule_args(name: &str, signer: ScVal) -> Result<Vec<ScVal>, Transf
     Ok(vec![default_ctx, name, valid_until, signers, policies])
 }
 
-/// Confirm a signed entry authorizes the wallet making exactly `call`, with no
-/// sub-invocations. The call is rebuilt server-side, so a tampered entry that
+/// A call and the calls it makes in turn that also need the wallet's approval.
+pub(super) fn invocation(call: InvokeContractArgs, inner: &[InvokeContractArgs]) -> SorobanAuthorizedInvocation {
+    let inner: Vec<_> = inner.iter().map(|call| invocation(call.clone(), &[])).collect();
+    SorobanAuthorizedInvocation {
+        function: SorobanAuthorizedFunction::ContractFn(call),
+        sub_invocations: inner.try_into().expect("a few calls"),
+    }
+}
+
+/// Confirm a signed entry authorizes the wallet making exactly `expected`. The call is rebuilt server-side, so a tampered entry that
 /// calls something else is refused before it is sponsored.
 fn verify_wallet_call(
     entry: &SorobanAuthorizationEntry,
     wallet: &ScAddress,
-    call: &InvokeContractArgs,
+    expected: &SorobanAuthorizedInvocation,
 ) -> Result<(), TransferError> {
     let SorobanCredentials::Address(credentials) = &entry.credentials else {
         return Err(TransferError::AuthMismatch);
     };
-    let invocation = &entry.root_invocation;
-    if &credentials.address != wallet
-        || !invocation.sub_invocations.is_empty()
-        || !matches!(&invocation.function, SorobanAuthorizedFunction::ContractFn(signed) if signed == call)
-    {
+    if &credentials.address != wallet || &entry.root_invocation != expected {
         return Err(TransferError::AuthMismatch);
     }
     Ok(())
@@ -427,11 +431,11 @@ pub(crate) fn rule_challenge(auth_entry_xdr: &str, rule: u32) -> Result<[u8; 32]
     passkey::challenge(&entry, rule)
 }
 
-/// The authorization for `wallet` making `call`, as base64 XDR, and the
+/// The authorization for `wallet` making `root_invocation`, as base64 XDR, and the
 /// challenge a signer under `rule` must approve.
 fn unsigned_entry(
     wallet: ScAddress,
-    call: InvokeContractArgs,
+    root_invocation: SorobanAuthorizedInvocation,
     rule: u32,
     latest_ledger: u32,
 ) -> Result<(String, [u8; 32]), TransferError> {
@@ -444,10 +448,7 @@ fn unsigned_entry(
             signature_expiration_ledger: latest_ledger + AUTH_TTL_LEDGERS,
             signature: ScVal::Void,
         }),
-        root_invocation: SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(call),
-            sub_invocations: Default::default(),
-        },
+        root_invocation,
     };
     let challenge = passkey::challenge(&entry, rule)?;
     let xdr = entry
@@ -635,7 +636,7 @@ impl Mainnet {
                 .try_into()
                 .expect("three arguments"),
         };
-        unsigned_entry(wallet, call, request.rule, latest_ledger)
+        unsigned_entry(wallet, invocation(call, &[]), request.rule, latest_ledger)
     }
 
     /// The stored authorization with the signature of a passkey that acts under
@@ -1157,6 +1158,18 @@ impl Mainnet {
         wallet_contract: &str,
         call: InvokeContractArgs,
     ) -> Result<(String, [u8; 32]), TransferError> {
+        self.prepare_wallet_calls(wallet_contract, call, &[], self.latest_ledger().await?)
+    }
+
+    /// The same, for a `call` that makes `inner` calls of its own in the
+    /// wallet's name. One approval covers them all.
+    pub(crate) fn prepare_wallet_calls(
+        &self,
+        wallet_contract: &str,
+        call: InvokeContractArgs,
+        inner: &[InvokeContractArgs],
+        latest_ledger: u32,
+    ) -> Result<(String, [u8; 32]), TransferError> {
         if self.fee_payer.is_none() {
             return Err(TransferError::SigningUnavailable);
         }
@@ -1164,7 +1177,7 @@ impl Mainnet {
         if !matches!(wallet, ScAddress::Contract(_)) {
             return Err(TransferError::InvalidInput);
         }
-        unsigned_entry(wallet, call, OWNER_RULE, self.latest_ledger().await?)
+        unsigned_entry(wallet, invocation(call, inner), OWNER_RULE, latest_ledger)
     }
 
     /// Attach one or more passkey assertions — all signing this entry's single
@@ -1217,6 +1230,18 @@ impl Mainnet {
         entry: SorobanAuthorizationEntry,
         label: &'static str,
     ) -> Result<(TransactionEnvelope, String), TransferError> {
+        self.sponsor_wallet_calls(wallet, call, &[], entry, label).await
+    }
+
+    /// The same, for a `call` prepared with `inner` calls.
+    pub(crate) async fn sponsor_wallet_calls(
+        &self,
+        wallet: ScAddress,
+        call: InvokeContractArgs,
+        inner: &[InvokeContractArgs],
+        entry: SorobanAuthorizationEntry,
+        label: &'static str,
+    ) -> Result<(TransactionEnvelope, String), TransferError> {
         let fee_payer = self
             .fee_payer
             .as_ref()
@@ -1231,7 +1256,7 @@ impl Mainnet {
         if !matches!(wallet, ScAddress::Contract(_)) {
             return Err(TransferError::InvalidInput);
         }
-        verify_wallet_call(&entry, &wallet, &call)?;
+        verify_wallet_call(&entry, &wallet, &invocation(call.clone(), inner))?;
 
         let function = HostFunction::InvokeContract(call);
         let auth = vec![entry]

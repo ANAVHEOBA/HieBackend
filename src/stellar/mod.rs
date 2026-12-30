@@ -1,5 +1,6 @@
 mod cctp;
 mod deployment;
+mod earn;
 mod family;
 mod passkey;
 mod send;
@@ -8,6 +9,7 @@ mod split;
 mod wallet;
 
 pub(crate) use cctp::FORWARDER;
+pub(crate) use earn::EarnMove;
 pub(crate) use family::{FamilyCall, LEDGERS_PER_DAY, SECONDS_PER_LEDGER};
 pub(crate) use passkey::Assertion;
 pub(crate) use send::{
@@ -43,6 +45,8 @@ struct Network {
     /// OpenZeppelin's spending-limit policy, v0.8.0 like the wallets. One
     /// shared contract; each wallet's limits are kept apart inside it.
     spending_limit: &'static str,
+    /// The Blend lending pool that Earn puts savings in.
+    earn_pool: &'static str,
     mirrors: &'static [&'static str],
 }
 
@@ -52,6 +56,8 @@ const MAINNET: Network = Network {
     usdc_issuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
     webauthn_verifier: "CB7HENHJ7NF34I5FFXQK7D5I3WWQRGB5O5XO77D3NXMT7LM7LOKRQ5YR",
     spending_limit: "CDB2CVES2QMAL73US4EEAM43B4V3MBEP4K6I2UM7XZ25O4GGQE5CY3UG",
+    // "Fixed v2.1", made by Blend's own v2.1 factory.
+    earn_pool: "CBAKAZUEJBAFA2DCGBRS2WKJT3FNIMJBHTFL76AY7XMAVEINQNNIQWAO",
     mirrors: &MIRROR_RPC_URLS,
 };
 
@@ -72,6 +78,8 @@ fn network() -> &'static Network {
             usdc_issuer: std::env::var("HIE_STELLAR_SOURCE_ACCOUNT").unwrap().leak(),
             webauthn_verifier: "CC7EKIHQP3TN4CARQDND6CEOY2UXLWWC2X5GHTD5NLAT7BG5GPZIOM3F",
             spending_limit: "CC3CEYQAP6NPNFIYSWL5MVZRCPJZGWX4XO7WDEJOUVGO2FZX5OONYPA5",
+            // Same code as the real one, set up for the test's own USDC.
+            earn_pool: std::env::var("HIE_TEST_EARN_POOL").unwrap_or_default().leak(),
             mirrors: &[],
         },
         _ => MAINNET,

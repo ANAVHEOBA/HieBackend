@@ -251,6 +251,19 @@ fn days_of(period: &str) -> Option<i32> {
         .filter(|days| (1..=7).contains(days))
 }
 
+/// What open links may still pay out of the owner's wallet.
+pub(super) async fn promised(pool: &sqlx::PgPool, owner: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(s.share_units * (s.people - (SELECT count(*) FROM hie_transfers t
+                                                WHERE t.split_id = s.id AND t.tx_hash IS NOT NULL))), 0)::bigint
+         FROM split_links s
+         WHERE s.owner_id = $1 AND s.state IN ('activating', 'active') AND s.expires_at > now()",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+}
+
 /// POST /split-links — a link for me to approve. No money moves, and nobody can
 /// join until I do. The same `request_id` gives back the same link.
 pub(super) async fn create(
@@ -298,13 +311,10 @@ pub(super) async fn create(
         }));
     }
 
-    // `promised` is what open links may still pay out of the same wallet.
-    let (open, today, promised): (i64, i64, i64) = sqlx::query_as(
+    let (open, today): (i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE state IN ('activating', 'active') AND expires_at > now()
                                    AND left_to_pay > 0),
-                count(*) FILTER (WHERE claimed_at > now() - interval '1 day'),
-                coalesce(sum(share_units * left_to_pay)
-                         FILTER (WHERE state IN ('activating', 'active') AND expires_at > now()), 0)::bigint
+                count(*) FILTER (WHERE claimed_at > now() - interval '1 day')
          FROM (SELECT s.*, s.people - (SELECT count(*) FROM hie_transfers t
                                        WHERE t.split_id = s.id AND t.tx_hash IS NOT NULL) AS left_to_pay
                FROM split_links s WHERE s.owner_id = $1) mine",
@@ -312,6 +322,7 @@ pub(super) async fn create(
     .bind(owner)
     .fetch_one(&state.pool)
     .await?;
+    let promised = promised(&state.pool, owner).await?;
     if open >= MAX_OPEN {
         return Err(invalid("split_too_many"));
     }

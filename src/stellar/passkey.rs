@@ -9,7 +9,7 @@ use p256::ecdsa::Signature as P256Signature;
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
     Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, Limits, ScAddress, ScBytes, ScMap,
-    ScMapEntry, ScVal, SorobanAuthorizationEntry, SorobanCredentials, WriteXdr,
+    ScMapEntry, ScVal, SorobanAuthorizationEntry, SorobanAuthorizedInvocation, SorobanCredentials, WriteXdr,
 };
 
 use super::{
@@ -52,9 +52,14 @@ fn map(entries: Vec<(ScVal, ScVal)>) -> Result<ScVal, TransferError> {
     ))))
 }
 
-/// Which of the wallet's rules the signature is used under.
-fn rule_ids(rule: u32) -> ScVal {
-    vector(vec![ScVal::U32(rule)])
+/// Which of the wallet's rules the signature is used under. The wallet wants
+/// one for every call being approved: the main one and any inside it.
+fn rule_ids(rule: u32, calls: usize) -> ScVal {
+    vector(vec![ScVal::U32(rule); calls])
+}
+
+fn calls(invocation: &SorobanAuthorizedInvocation) -> usize {
+    1 + invocation.sub_invocations.iter().map(calls).sum::<usize>()
 }
 
 fn xdr(value: &impl WriteXdr) -> Result<Vec<u8>, TransferError> {
@@ -78,13 +83,13 @@ pub(crate) fn challenge(
         invocation: entry.root_invocation.clone(),
     });
     let payload: [u8; 32] = Sha256::digest(xdr(&payload)?).into();
-    digest(&credentials.address, &payload, rule)
+    digest(&credentials.address, &payload, rule_ids(rule, calls(&entry.root_invocation)))
 }
 
-fn digest(account: &ScAddress, payload: &[u8; 32], rule: u32) -> Result<[u8; 32], TransferError> {
+fn digest(account: &ScAddress, payload: &[u8; 32], rules: ScVal) -> Result<[u8; 32], TransferError> {
     let preimage = record(vec![
         ("account", ScVal::Address(account.clone())),
-        ("context_rule_ids", rule_ids(rule)),
+        ("context_rule_ids", rules),
         ("signature_payload", bytes(payload)?),
     ])?;
     Ok(Sha256::digest(xdr(&preimage)?).into())
@@ -125,7 +130,7 @@ pub(crate) fn attach_signers(
     // A Soroban map must have keys in ascending XDR order, or the host rejects it.
     entries.sort_by(|a, b| sort_key(&a.0).cmp(&sort_key(&b.0)));
     let auth_payload = record(vec![
-        ("context_rule_ids", rule_ids(rule)),
+        ("context_rule_ids", rule_ids(rule, calls(&entry.root_invocation))),
         ("signers", map(entries)?),
     ])?;
     let SorobanCredentials::Address(credentials) = &mut entry.credentials else {

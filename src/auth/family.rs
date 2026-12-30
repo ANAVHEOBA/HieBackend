@@ -52,7 +52,7 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(8);
 const FUNDS_WITHIN: Duration = Duration::from_secs(3);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
-fn invalid(code: &'static str) -> AuthError {
+pub(super) fn invalid(code: &'static str) -> AuthError {
     AuthError::TransferInvalid(code)
 }
 

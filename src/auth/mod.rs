@@ -2,6 +2,7 @@ mod controller;
 mod crud;
 mod crypto;
 mod deposits;
+mod earn;
 mod error;
 mod family;
 mod forward;
