@@ -4,7 +4,7 @@
 
 Mum can take up to $50 a week with her own passkey, and the wallet itself refuses the 51st dollar. No seed phrase and no shared password.
 
-**[Open the app: usehie.xyz](https://usehie.xyz)** · [Watch the 41-second video](https://github.com/ANAVHEOBA/hie-frontend/blob/main/docs/hie-launch.mp4) · [Frontend code](https://github.com/ANAVHEOBA/hie-frontend) · [API: live](https://hiebackend-production.up.railway.app/auth/me)
+**[Open the app: usehie.xyz](https://usehie.xyz)** · **[Watch the demo (1:33)](https://youtu.be/W5U40W7bHBE)** · [Frontend code](https://github.com/ANAVHEOBA/hie-frontend) · [API: live](https://hiebackend-production.up.railway.app/auth/me)
 
 This repository is the API, in Rust (axum, PostgreSQL). It prepares each payment, checks the passkey, pays the network fee and follows the payment until the network has settled it.
 
@@ -15,6 +15,7 @@ This repository is the API, in Rust (axum, PostgreSQL). It prepares each payment
 - **It is live on Stellar mainnet** with real USDC, at [usehie.xyz](https://usehie.xyz). Sign in with Google, make a passkey, and you have a smart wallet.
 - **The main idea:** give someone a limited amount from your wallet, taken with *their own* passkey. The limit is a rule inside the owner's wallet contract, so our server can't go over it.
 - **What is Stellar-specific:** OpenZeppelin smart accounts, passkey signatures checked on-chain, context rules, a spending-limit policy, Blend, and sponsored fees.
+- **See it work:** [the demo video](https://youtu.be/W5U40W7bHBE) shows the real app on Stellar's test network, with play money. Mum tries $2 and is refused, takes $1, and then the wallet refuses $1 more even when it is asked directly.
 - **Check it yourself:** [transactions you can open](#check-it-yourself), and tests that run the whole feature [against Stellar's test network](#test-it).
 - **What isn't finished** is listed under [What to know](#what-to-know).
 
@@ -105,6 +106,8 @@ These are from a run of our own tests on Stellar's **test network** on 31 Decemb
 | A Split link is approved, with a total and an end date | [`c8b4e55d…`](https://stellar.expert/explorer/testnet/tx/c8b4e55d08327d217e349011af1b511a951243824d906aed20fa2140a7abd2cc) |
 | The first person on the link gets their share | [`be4269c2…`](https://stellar.expert/explorer/testnet/tx/be4269c2ad6c5f38e64181718e130bb98b89e606d0b2aba3a8e191c8690c7708) |
 | Stellar checks a post-quantum (ML-DSA-65) signature made by our code | [`75cec0f4…`](https://stellar.expert/explorer/testnet/tx/75cec0f46a962a69af31bfe3712b9e74b2b842447a92fd77bc5d0525bd151c00) |
+
+The two transactions in the [demo video](https://youtu.be/W5U40W7bHBE): [the limit is saved](https://stellar.expert/explorer/testnet/tx/e249a3595b1dc083b93144fe9fc6648288e6f15d7466a0ebbca5527ad2f87968), [Mum takes $1](https://stellar.expert/explorer/testnet/tx/0f47c2e0eb6a72eafeb652fee8d7f05e527cb6a0ccf65a12e2befb268b461cc3).
 
 A refused payment has no transaction to link: the network turns it down in simulation, so it is never sent. The test asks for it directly, skipping our own checks, and passes only if the wallet refuses.
 
