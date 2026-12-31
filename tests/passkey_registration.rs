@@ -74,13 +74,12 @@ async fn google_callback_is_bound_to_its_browser_and_consumed_once(pool: PgPool)
     let google = hie_backend::GoogleLogin::new(
         "fixture.apps.googleusercontent.com".into(),
         "test-secret".into(),
-        &origin,
     )
     .unwrap();
     let app = hie_backend::mainnet_app_with_google(
         pool.clone(),
         "hie.example",
-        &origin,
+        &[origin],
         hie_backend::DEFAULT_MAINNET_RPC_URL,
         Some(google),
     )
@@ -148,13 +147,12 @@ async fn google_user_enrolls_one_passkey_and_wallet_access_stays_bound_to_that_a
     let google = hie_backend::GoogleLogin::new(
         "fixture.apps.googleusercontent.com".into(),
         "test-secret".into(),
-        &origin,
     )
     .unwrap();
     let app = hie_backend::mainnet_app_with_google(
         pool.clone(),
         "hie.example",
-        &origin,
+        &[origin],
         hie_backend::DEFAULT_MAINNET_RPC_URL,
         Some(google),
     )
@@ -671,4 +669,84 @@ async fn mainnet_accepts_unsigned_wallet_deployment_simulation(pool: PgPool) {
         json_body(pending).await["error"],
         "deployment_not_confirmed"
     );
+}
+
+/// Two web addresses, one kind of passkey.
+#[sqlx::test(migrator = "hie_backend::MIGRATOR")]
+async fn a_second_address_signs_in_and_makes_the_same_kind_of_passkey(pool: PgPool) {
+    use webauthn_authenticator_rs::AuthenticatorBackend;
+    const SECOND: &str = "https://hie-two.example";
+    let url = |origin: &str| Url::parse(origin).unwrap();
+    let make = |origins: &[Url], google: bool| {
+        hie_backend::mainnet_app_with_google(
+            pool.clone(),
+            "hie.example",
+            origins,
+            hie_backend::DEFAULT_MAINNET_RPC_URL,
+            google.then(|| {
+                hie_backend::GoogleLogin::new("fixture.apps.googleusercontent.com".into(), "test-secret".into()).unwrap()
+            }),
+        )
+    };
+    // The order must not matter, and passkeys need a home.
+    assert!(make(&[url(SECOND), url(ORIGIN)], false).is_ok());
+    assert!(make(&[url(SECOND)], false).is_err());
+    assert!(make(&[], false).is_err());
+    assert!(make(&[url(ORIGIN), url("http://localhost:3005")], false).is_err());
+
+    let app = make(&[url(ORIGIN), url(SECOND)], false).unwrap();
+    let begin = |origin: &'static str| {
+        app.clone().oneshot(Request::post(START).header(header::ORIGIN, origin).body(Body::empty()).unwrap())
+    };
+    assert_eq!(begin("https://evil.example").await.unwrap().status(), StatusCode::FORBIDDEN);
+    for (signed_on, expected) in [
+        (SECOND, StatusCode::CREATED),
+        ("https://evil.example", StatusCode::BAD_REQUEST),
+    ] {
+        let response = begin(SECOND).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response_cookie(&response, "__Host-hie-registration=");
+        let started = json_body(response).await;
+        assert_eq!(started["publicKey"]["rp"]["id"], "hie.example");
+        let options = serde_json::from_value(started["publicKey"].clone()).unwrap();
+        let credential = SoftPasskey::new(true).perform_register(url(signed_on), options, 1000).unwrap();
+        let body = json!({ "registration_id": started["registration_id"], "credential": credential });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(FINISH)
+                    .header(header::ORIGIN, SECOND)
+                    .header(header::COOKIE, cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "signed on {signed_on}");
+    }
+
+    // Google brings people back to the address they left from.
+    let app = make(&[url(ORIGIN), url(SECOND)], true).unwrap();
+    for (query, back) in [
+        ("", ORIGIN),
+        ("?from=https%3A%2F%2Fhie.example", ORIGIN),
+        ("?from=https%3A%2F%2Fhie-two.example", SECOND),
+        ("?from=https%3A%2F%2Fevil.example", ORIGIN),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(format!("/auth/google/start{query}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let url = Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["redirect_uri"], format!("{back}/auth/google/callback"), "{query}");
+        let saved: String =
+            sqlx::query_scalar("SELECT origin FROM google_auth_challenges ORDER BY expires_at DESC LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(saved, back);
+    }
 }

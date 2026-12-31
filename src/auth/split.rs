@@ -430,7 +430,7 @@ pub(super) async fn approve(
         .find(|passkey| passkey.cred_id().as_slice() == raw_id)
         .ok_or(AuthError::CredentialRejected)?;
     let challenge = transfer_challenge(&pending.auth_xdr).map_err(AuthError::Transfer)?;
-    check_assertion(&input.credential, &passkey, &challenge, &state.allowed_origin)?;
+    check_assertion(&input.credential, &passkey, &challenge, &state.allowed_origins)?;
 
     // Take it, so two taps can't both send it.
     let claimed = sqlx::query(

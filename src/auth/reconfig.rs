@@ -29,7 +29,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json as DbJson;
 use uuid::Uuid;
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential, Url};
+use webauthn_rs::prelude::{Passkey, PublicKeyCredential};
 
 use super::{controller::AuthState, error::AuthError};
 use crate::stellar::{Assertion, TransferError};
@@ -139,13 +139,10 @@ fn required_creds<'a>(
 }
 
 fn webauthn_options(
-    origin: &str,
+    rp_id: &str,
     challenge: &[u8; 32],
     required: &[(String, &Passkey)],
 ) -> serde_json::Value {
-    let rp_id = Url::parse(origin)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned));
     serde_json::json!({
         "challenge": BASE64_URL_SAFE_NO_PAD.encode(challenge),
         "rpId": rp_id,
@@ -176,7 +173,7 @@ fn check_reconfig_assertion(
     credential: &PublicKeyCredential,
     passkey: &Passkey,
     challenge: &[u8; 32],
-    origin: &str,
+    origins: &[String],
 ) -> Result<(), AuthError> {
     #[derive(Deserialize)]
     struct ClientData {
@@ -186,7 +183,7 @@ fn check_reconfig_assertion(
     let client: ClientData = serde_json::from_slice(credential.response.client_data_json.as_ref())
         .map_err(|_| AuthError::CredentialRejected)?;
     let raw_id: &[u8] = credential.raw_id.as_ref();
-    if raw_id != passkey.cred_id().as_slice() || client.origin != origin {
+    if raw_id != passkey.cred_id().as_slice() || !origins.contains(&client.origin) {
         return Err(AuthError::CredentialRejected);
     }
     if client.challenge != BASE64_URL_SAFE_NO_PAD.encode(challenge) {
@@ -280,7 +277,7 @@ pub(super) async fn prepare(
     Ok(Json(ReconfigState {
         step,
         done: false,
-        public_key: Some(webauthn_options(&state.allowed_origin, &challenge, &required)),
+        public_key: Some(webauthn_options(&state.rp_id, &challenge, &required)),
         message: step_message(step, needed.len()),
         needed,
         tx_hash: None,
@@ -333,7 +330,7 @@ pub(super) async fn sign(
         .find(|(_, pk)| raw_id == pk.cred_id().as_slice())
         .map(|(id, pk)| (id.clone(), *pk))
         .ok_or(AuthError::CredentialRejected)?;
-    check_reconfig_assertion(&req.credential, matched.1, &challenge, &state.allowed_origin)?;
+    check_reconfig_assertion(&req.credential, matched.1, &challenge, &state.allowed_origins)?;
 
     // Store this approval.
     let mut assertions = row.assertions;
@@ -360,7 +357,7 @@ pub(super) async fn sign(
         return Ok(Json(ReconfigState {
             step,
             done: false,
-            public_key: Some(webauthn_options(&state.allowed_origin, &challenge, &required)),
+            public_key: Some(webauthn_options(&state.rp_id, &challenge, &required)),
             message: step_message(step, needed.len()),
             needed,
             tx_hash: None,

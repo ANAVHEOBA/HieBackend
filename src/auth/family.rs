@@ -652,7 +652,7 @@ pub(super) async fn approve(
         .find(|passkey| passkey.cred_id().as_slice() == raw_id)
         .ok_or(AuthError::CredentialRejected)?;
     let challenge = transfer_challenge(&pending.auth_xdr).map_err(AuthError::Transfer)?;
-    check_assertion(&input.credential, &passkey, &challenge, &state.allowed_origin)?;
+    check_assertion(&input.credential, &passkey, &challenge, &state.allowed_origins)?;
 
     if claim(&state.pool, id, &pending).await? {
         // On its own task: closing the app must not cut a change in half.
@@ -1056,6 +1056,29 @@ pub(super) mod tests {
         }
     }
 
+    /// One passkey pays from every address of ours, and from nobody else's.
+    #[test]
+    fn the_same_passkey_approves_on_each_of_our_addresses() {
+        use webauthn_authenticator_rs::AuthenticatorBackend;
+        let mut device = Device::new();
+        let ours = [ORIGIN.to_owned(), "https://hie-two.example/".to_owned()];
+        let challenge = [7; 32];
+        let mut from = |origin: &str, challenge: &[u8; 32]| {
+            let options = serde_json::from_value(json!({
+                "challenge": URL.encode(challenge), "rpId": "hie.example", "userVerification": "required",
+                "allowCredentials": [{ "type": "public-key", "id": URL.encode(device.passkey.cred_id()) }],
+            }))
+            .unwrap();
+            let signed = device.key.perform_auth(Url::parse(origin).unwrap(), options, 1000).unwrap();
+            check_assertion(&signed, &device.passkey, &[7; 32], &ours)
+        };
+        assert!(from(&ours[0], &challenge).is_ok());
+        assert!(from(&ours[1], &challenge).is_ok());
+        assert!(matches!(from("https://evil.example/", &challenge), Err(AuthError::CredentialRejected)));
+        assert!(matches!(from("https://hie-two.example.evil.example/", &challenge), Err(AuthError::CredentialRejected)));
+        assert!(matches!(from(&ours[1], &[8; 32]), Err(AuthError::PaymentAuthInvalid)));
+    }
+
     use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as URL};
 
     pub(in crate::auth) struct Person {
@@ -1115,7 +1138,8 @@ pub(super) mod tests {
             pool: pool.clone(),
             stellar,
             google: None,
-            allowed_origin: ORIGIN.into(),
+            rp_id: "hie.example".into(),
+            allowed_origins: vec![ORIGIN.into()],
             secure_cookie: true,
         }
     }

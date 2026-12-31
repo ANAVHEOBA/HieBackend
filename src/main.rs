@@ -13,9 +13,13 @@ async fn main() -> anyhow::Result<()> {
 
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL is required")?;
     let rp_id = env::var("HIE_WEBAUTHN_RP_ID").context("HIE_WEBAUTHN_RP_ID is required")?;
-    let origin =
-        Url::parse(&env::var("HIE_WEBAUTHN_ORIGIN").context("HIE_WEBAUTHN_ORIGIN is required")?)
-            .context("HIE_WEBAUTHN_ORIGIN is not a valid URL")?;
+    // One address, or several with commas between them.
+    let origins = env::var("HIE_WEBAUTHN_ORIGIN")
+        .context("HIE_WEBAUTHN_ORIGIN is required")?
+        .split(',')
+        .map(|origin| Url::parse(origin.trim()))
+        .collect::<Result<Vec<_>, _>>()
+        .context("HIE_WEBAUTHN_ORIGIN is not a valid URL")?;
     // Render (and most PaaS) inject PORT and require binding 0.0.0.0, not
     // loopback. When PORT is present it wins, so a stale HIE_BIND_ADDR in the
     // hosting env can't pin us to 127.0.0.1; locally, with no PORT, an explicit
@@ -33,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
         env::var("GOOGLE_CLIENT_ID"),
         env::var("GOOGLE_CLIENT_SECRET"),
     ) {
-        (Ok(id), Ok(secret)) => Some(hie_backend::GoogleLogin::new(id, secret, &origin)?),
+        (Ok(id), Ok(secret)) => Some(hie_backend::GoogleLogin::new(id, secret)?),
         (Err(env::VarError::NotPresent), Err(env::VarError::NotPresent)) => None,
         _ => anyhow::bail!(
             "set both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable Google sign-in"
@@ -63,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
     let app = hie_backend::mainnet_app_with_google(
         pool.clone(),
         &rp_id,
-        &origin,
+        &origins,
         &stellar_rpc_url,
         google,
     )?;

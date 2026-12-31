@@ -11,7 +11,7 @@ use webauthn_rs::prelude::Url;
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
 pub fn app(pool: PgPool, rp_id: &str, origin: &Url) -> anyhow::Result<Router> {
-    auth::router(pool, rp_id, origin, None, None)
+    auth::router(pool, rp_id, std::slice::from_ref(origin), None, None)
 }
 
 pub fn mainnet_app(
@@ -20,17 +20,18 @@ pub fn mainnet_app(
     origin: &Url,
     rpc_url: &str,
 ) -> anyhow::Result<Router> {
-    mainnet_app_with_google(pool, rp_id, origin, rpc_url, None)
+    mainnet_app_with_google(pool, rp_id, std::slice::from_ref(origin), rpc_url, None)
 }
 
+/// `origins`: every web address the app answers on. See `auth::router`.
 pub fn mainnet_app_with_google(
     pool: PgPool,
     rp_id: &str,
-    origin: &Url,
+    origins: &[Url],
     rpc_url: &str,
     google: Option<GoogleLogin>,
 ) -> anyhow::Result<Router> {
     let mainnet = stellar::Mainnet::new(rpc_url)?;
     let stellar_routes = mainnet.routes();
-    Ok(auth::router(pool, rp_id, origin, Some(mainnet), google)?.merge(stellar_routes))
+    Ok(auth::router(pool, rp_id, origins, Some(mainnet), google)?.merge(stellar_routes))
 }

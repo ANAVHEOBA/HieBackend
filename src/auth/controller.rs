@@ -21,7 +21,10 @@ pub(super) struct AuthState {
     pub pool: PgPool,
     pub stellar: Option<crate::stellar::Mainnet>,
     pub google: Option<super::GoogleLogin>,
-    pub allowed_origin: String,
+    /// What every passkey belongs to.
+    pub rp_id: String,
+    /// The addresses the app answers on, the main one first.
+    pub allowed_origins: Vec<String>,
     pub secure_cookie: bool,
 }
 
@@ -30,11 +33,15 @@ impl AuthState {
         let origin = headers
             .get(header::ORIGIN)
             .and_then(|value| value.to_str().ok());
-        if origin == Some(self.allowed_origin.as_str()) {
+        if origin.is_some_and(|origin| self.is_ours(origin)) {
             Ok(())
         } else {
             Err(AuthError::OriginRejected)
         }
+    }
+
+    pub(super) fn is_ours(&self, origin: &str) -> bool {
+        self.allowed_origins.iter().any(|ours| ours == origin)
     }
 
     fn cookie_name(&self) -> &'static str {

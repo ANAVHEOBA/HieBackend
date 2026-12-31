@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,7 +24,6 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use uuid::Uuid;
-use webauthn_rs::prelude::Url;
 
 use super::{
     REGISTRATION_TTL_SECONDS, controller::AuthState, error::AuthError, session::token_hash,
@@ -37,14 +37,13 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(900);
 pub struct GoogleLogin {
     client_id: ClientId,
     secret: ClientSecret,
-    redirect_uri: RedirectUrl,
     authorization_client: CoreClient<EndpointSet>,
     http: reqwest::Client,
     discovery: Mutex<Option<(Instant, CoreProviderMetadata)>>,
 }
 
 impl GoogleLogin {
-    pub fn new(client_id: String, secret: String, origin: &Url) -> anyhow::Result<Self> {
+    pub fn new(client_id: String, secret: String) -> anyhow::Result<Self> {
         ensure!(
             client_id.ends_with(".apps.googleusercontent.com")
                 && !client_id.contains(char::is_whitespace),
@@ -54,15 +53,13 @@ impl GoogleLogin {
             !secret.trim().is_empty() && !secret.contains(char::is_whitespace),
             "invalid GOOGLE_CLIENT_SECRET"
         );
-        let redirect_uri = RedirectUrl::from_url(origin.join(CALLBACK_PATH)?);
         let client_id = ClientId::new(client_id);
         let authorization_client = CoreClient::new(
             client_id.clone(),
             IssuerUrl::new(GOOGLE_ISSUER.into()).expect("static Google issuer"),
             CoreJsonWebKeySet::default(),
         )
-        .set_auth_uri(AuthUrl::new(AUTHORIZE_URL.into()).expect("static Google authorization URL"))
-        .set_redirect_uri(redirect_uri.clone());
+        .set_auth_uri(AuthUrl::new(AUTHORIZE_URL.into()).expect("static Google authorization URL"));
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
@@ -71,7 +68,6 @@ impl GoogleLogin {
         Ok(Self {
             client_id,
             secret: ClientSecret::new(secret),
-            redirect_uri,
             authorization_client,
             http,
             discovery: Mutex::new(None),
@@ -108,6 +104,7 @@ impl GoogleLogin {
         &self,
         code: String,
         proof: GoogleChallenge,
+        redirect_uri: RedirectUrl,
     ) -> Result<(String, Option<String>, Option<String>), AuthError> {
         let (fetched_at, metadata) = self.provider(None).await?;
         let client = CoreClient::from_provider_metadata(
@@ -116,7 +113,7 @@ impl GoogleLogin {
             Some(self.secret.clone()),
         )
         .set_auth_type(AuthType::RequestBody)
-        .set_redirect_uri(self.redirect_uri.clone());
+        .set_redirect_uri(redirect_uri);
         let tokens = client
             .exchange_code(AuthorizationCode::new(code))
             .map_err(|_| AuthError::GoogleUnavailable)?
@@ -179,6 +176,20 @@ impl GoogleLogin {
 struct GoogleChallenge {
     nonce: String,
     pkce_verifier: String,
+    /// Where sign-in started. Null in rows from before there were several.
+    origin: Option<String>,
+}
+
+/// Where Google sends people back to on `origin`.
+fn redirect_uri(origin: &str) -> Result<RedirectUrl, AuthError> {
+    RedirectUrl::new(format!("{origin}{CALLBACK_PATH}")).map_err(|_| AuthError::GoogleUnavailable)
+}
+
+#[derive(Deserialize)]
+pub(super) struct GoogleStart {
+    /// The address the person is on. Cookies stay on that address, so Google
+    /// must send them back to it and not to another of ours.
+    from: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -200,11 +211,18 @@ impl AuthState {
 pub(super) async fn start(
     State(state): State<Arc<AuthState>>,
     cookies: CookieJar,
+    Query(query): Query<GoogleStart>,
 ) -> Result<(CookieJar, Redirect), AuthError> {
     let google = state
         .google
         .as_ref()
         .ok_or(AuthError::GoogleSignInDisabled)?;
+    // Never send anyone to an address that isn't ours.
+    let origin = query
+        .from
+        .filter(|from| state.is_ours(from))
+        .or_else(|| state.allowed_origins.first().cloned())
+        .ok_or(AuthError::GoogleUnavailable)?;
     let (pkce, verifier) = PkceCodeChallenge::new_random_sha256();
     let (url, csrf, nonce) = google
         .authorization_client
@@ -213,6 +231,7 @@ pub(super) async fn start(
             CsrfToken::new_random,
             Nonce::new_random,
         )
+        .set_redirect_uri(Cow::Owned(redirect_uri(&origin)?))
         .add_scope(openidconnect::Scope::new("email".to_owned()))
         .add_scope(openidconnect::Scope::new("profile".to_owned()))
         .set_pkce_challenge(pkce)
@@ -222,11 +241,11 @@ pub(super) async fn start(
     let browser = Uuid::new_v4();
     let state_hash = Sha256::digest(csrf.secret().as_bytes());
     sqlx::query(
-        "INSERT INTO google_auth_challenges (state_hash, browser_hash, nonce, pkce_verifier, expires_at)
-         VALUES ($1, $2, $3, $4, now() + $5::integer * INTERVAL '1 second')",
+        "INSERT INTO google_auth_challenges (state_hash, browser_hash, nonce, pkce_verifier, expires_at, origin)
+         VALUES ($1, $2, $3, $4, now() + $5::integer * INTERVAL '1 second', $6)",
     )
     .bind(state_hash.as_slice()).bind(token_hash(browser).as_slice()).bind(nonce.secret()).bind(verifier.secret())
-    .bind(REGISTRATION_TTL_SECONDS).execute(&state.pool).await?;
+    .bind(REGISTRATION_TTL_SECONDS).bind(&origin).execute(&state.pool).await?;
     let mut cookie = state.cookie(
         state.google_cookie_name(),
         browser,
@@ -252,12 +271,14 @@ pub(super) async fn callback(
     let state_hash = Sha256::digest(query.state.as_bytes());
     let proof = sqlx::query_as::<_, GoogleChallenge>(
         "DELETE FROM google_auth_challenges WHERE state_hash = $1 AND browser_hash = $2 AND expires_at > now()
-         RETURNING nonce, pkce_verifier",
+         RETURNING nonce, pkce_verifier, origin",
     )
     .bind(state_hash.as_slice()).bind(token_hash(browser).as_slice()).fetch_optional(&state.pool).await?
     .ok_or(AuthError::GoogleSignInRejected)?;
+    let origin = proof.origin.as_deref().or(state.allowed_origins.first().map(String::as_str));
+    let redirect_uri = redirect_uri(origin.ok_or(AuthError::GoogleSignInRejected)?)?;
     let code = query.code.ok_or(AuthError::GoogleSignInRejected)?;
-    let (subject, email, first_name) = google.subject(code, proof).await?;
+    let (subject, email, first_name) = google.subject(code, proof, redirect_uri).await?;
     let cookie = state.cookie(
         state.google_cookie_name(),
         browser,

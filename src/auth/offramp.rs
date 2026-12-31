@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use sqlx::types::Json as DbJson;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PublicKeyCredential, RequestChallengeResponse, Url,
+    Passkey, PasskeyAuthentication, PublicKeyCredential, RequestChallengeResponse,
 };
 
 use crate::stellar::{Assertion, TransferError, TransferRequest};
@@ -2238,12 +2238,9 @@ pub(super) fn passkey_request(
     passkeys: &[Passkey],
     challenge: &[u8; 32],
 ) -> serde_json::Value {
-    let rp_id = Url::parse(&state.allowed_origin)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned));
     serde_json::json!({
         "challenge": BASE64_URL_SAFE_NO_PAD.encode(challenge),
-        "rpId": rp_id,
+        "rpId": state.rp_id,
         "timeout": REGISTRATION_TTL_SECONDS * 1000,
         "userVerification": "required",
         "allowCredentials": passkeys.iter()
@@ -2258,7 +2255,7 @@ pub(super) fn check_assertion(
     credential: &PublicKeyCredential,
     passkey: &Passkey,
     challenge: &[u8; 32],
-    origin: &str,
+    origins: &[String],
 ) -> Result<(), AuthError> {
     #[derive(Deserialize)]
     struct ClientData {
@@ -2268,7 +2265,7 @@ pub(super) fn check_assertion(
     let client: ClientData = serde_json::from_slice(credential.response.client_data_json.as_ref())
         .map_err(|_| AuthError::CredentialRejected)?;
     let raw_id: &[u8] = credential.raw_id.as_ref();
-    if raw_id != passkey.cred_id().as_slice() || client.origin != origin {
+    if raw_id != passkey.cred_id().as_slice() || !origins.contains(&client.origin) {
         return Err(AuthError::CredentialRejected);
     }
     if client.challenge != BASE64_URL_SAFE_NO_PAD.encode(challenge) {
@@ -2325,7 +2322,7 @@ pub(super) async fn submit_send(
     let passkey =
         user_passkey_by_cred(&state.pool, user_id, req.credential.raw_id.as_ref()).await?;
     let challenge = crate::stellar::transfer_challenge(&auth_xdr).map_err(AuthError::Transfer)?;
-    check_assertion(&req.credential, &passkey, &challenge, &state.allowed_origin)?;
+    check_assertion(&req.credential, &passkey, &challenge, &state.allowed_origins)?;
 
     // Claim it, so two taps can't both broadcast.
     let claimed = sqlx::query(

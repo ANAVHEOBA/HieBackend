@@ -512,7 +512,7 @@ pub(super) async fn send(
         user_passkey_by_cred(&state.pool, user_id, input.credential.raw_id.as_ref()).await?;
     let challenge =
         rule_challenge(&pending.auth_xdr, rule).map_err(AuthError::Transfer)?;
-    check_assertion(&input.credential, &passkey, &challenge, &state.allowed_origin)?;
+    check_assertion(&input.credential, &passkey, &challenge, &state.allowed_origins)?;
 
     // Claim it, so two taps can't both broadcast.
     let claimed = sqlx::query(
