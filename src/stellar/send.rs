@@ -1337,7 +1337,7 @@ impl Mainnet {
     /// Read a read-only getter on the account contract and return its decoded
     /// value. Recording-mode simulation, no auth — valid only for functions
     /// that do not `require_auth`.
-    async fn simulate_getter(
+    pub(super) async fn simulate_getter(
         &self,
         wallet: ScAddress,
         function_name: ScSymbol,

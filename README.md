@@ -4,9 +4,27 @@
 
 Mum can take up to $50 a week with her own passkey, and the wallet itself refuses the 51st dollar. No seed phrase and no shared password.
 
-[Open the app](https://hie-frontend-alpha.vercel.app) · [Frontend code](https://github.com/ANAVHEOBA/hie-frontend) · [API: live](https://hiebackend-production.up.railway.app/auth/me)
+**[Open the app: usehie.xyz](https://usehie.xyz)** · [Watch the 41-second video](https://github.com/ANAVHEOBA/hie-frontend/blob/main/docs/hie-launch.mp4) · [Frontend code](https://github.com/ANAVHEOBA/hie-frontend) · [API: live](https://hiebackend-production.up.railway.app/auth/me)
 
 This repository is the API, in Rust (axum, PostgreSQL). It prepares each payment, checks the passkey, pays the network fee and follows the payment until the network has settled it.
+
+![A family member tries to take $51 from a $50 limit and the wallet refuses. Then $50 goes through.](docs/the-51st-dollar.gif)
+
+## For judges
+
+- **It is live on Stellar mainnet** with real USDC, at [usehie.xyz](https://usehie.xyz). Sign in with Google, make a passkey, and you have a smart wallet.
+- **The main idea:** give someone a limited amount from your wallet, taken with *their own* passkey. The limit is a rule inside the owner's wallet contract, so our server can't go over it.
+- **What is Stellar-specific:** OpenZeppelin smart accounts, passkey signatures checked on-chain, context rules, a spending-limit policy, Blend, and sponsored fees.
+- **Check it yourself:** [transactions you can open](#check-it-yourself), and tests that run the whole feature [against Stellar's test network](#test-it).
+- **What isn't finished** is listed under [What to know](#what-to-know).
+
+| The owner sets a limit | Mum sees it at home | $51 is refused | $50 arrives |
+|:---:|:---:|:---:|:---:|
+| <img src="docs/added.jpg" width="200" alt="Hie app: Mum can now take up to $50 a week from the owner's wallet"> | <img src="docs/mum-home.jpg" width="200" alt="Hie app on Mum's phone: @ada shares with you, $50 you can take, with a Take button"> | <img src="docs/take51.jpg" width="200" alt="Hie app: 51 dollars shown in red with the message That's too much. You can take $50 now"> | <img src="docs/taken.jpg" width="200" alt="Hie app: $50 is yours. It is in your Hie wallet, ready to use"> |
+
+<sub>Real app screens with sample names and amounts.</sub>
+
+**Contents:** [What it does](#what-it-does) · [How it uses Stellar](#how-it-uses-stellar) · [Check it yourself](#check-it-yourself) · [Post-quantum backup key](#post-quantum-backup-key-experimental) · [Run it](#run-it) · [Test it](#test-it) · [API](#api) · [Money safety](#money-safety) · [What to know](#what-to-know)
 
 ## What it does
 
@@ -51,6 +69,8 @@ The limit doesn't depend on our server. Even if it were hacked, this access coul
 
 A link is a rule of the same kind, but its key belongs to this server, because the people who will join aren't known yet. The owner's one approval fixes the total and the end date on the wallet. The money stays in the wallet until someone joins.
 
+<img src="docs/split.jpg" width="200" alt="Hie app: Split Pay, $50 for 10 people, each person gets $5"> <img src="docs/earn.jpg" width="200" alt="Hie app: savings of $25.12 at about 4.6% a year, with Take out and Add money">
+
 ### Earn
 
 The user's wallet supplies USDC to a [Blend](https://www.blend.capital) pool in its own name. One passkey approval covers the deposit and the USDC transfer inside it. The rate and the balance are read from the pool, never from our database.
@@ -69,6 +89,44 @@ Hie wrote no contracts of its own. It builds on published ones.
 | Circle CCTP forwarder | [`CBZL2IH7…DF5T`](https://stellar.expert/explorer/public/contract/CBZL2IH7F6BIDAA3WBNXYKIXSATJGMSW7K5P5MJ6STX5RXN47TZJDF5T) |
 
 The server compares the wallet and verifier code on the network with pinned hashes before it uses them.
+
+## Check it yourself
+
+These are from a run of our own tests on Stellar's **test network** on 31 December 2026, with play money. Open any of them:
+
+| What happened | Transaction |
+|---|---|
+| The owner adds a family member with a limit of 5 a week | [`045348fa…`](https://stellar.expert/explorer/testnet/tx/045348fac7c4a507f7438a1842fda2fec10a75df03f22f8e83fde1f6bfc21f93) |
+| The member takes 3 with their own passkey | [`c0867b3b…`](https://stellar.expert/explorer/testnet/tx/c0867b3bdef5fdee43b829e3c05244464f6060799816bfe0f235c1ca73bb5113) |
+| The member takes the last 2 | [`149a7dc1…`](https://stellar.expert/explorer/testnet/tx/149a7dc15b599ed444d947c8dbdcfc9f31fea4ac6361cd9ac7abc061482f3658) |
+| The owner raises the limit | [`d48db7dc…`](https://stellar.expert/explorer/testnet/tx/d48db7dc635aebb15fbdc5ff60fb1a328e15b68be1723e33e03c0777bb6bc3e1) |
+| The owner pauses the member | [`c686bc8d…`](https://stellar.expert/explorer/testnet/tx/c686bc8dbebfff0341180fcd58f4f7032ee7ee12e0d48b0e81a9cfd840ff19c5) |
+| The owner removes the member | [`3d6808fc…`](https://stellar.expert/explorer/testnet/tx/3d6808fc24ebda3c5f4839be4925db1e4a8af5f83e63e8e9f73c9f27542f3623) |
+| A Split link is approved, with a total and an end date | [`c8b4e55d…`](https://stellar.expert/explorer/testnet/tx/c8b4e55d08327d217e349011af1b511a951243824d906aed20fa2140a7abd2cc) |
+| The first person on the link gets their share | [`be4269c2…`](https://stellar.expert/explorer/testnet/tx/be4269c2ad6c5f38e64181718e130bb98b89e606d0b2aba3a8e191c8690c7708) |
+| Stellar checks a post-quantum (ML-DSA-65) signature made by our code | [`75cec0f4…`](https://stellar.expert/explorer/testnet/tx/75cec0f46a962a69af31bfe3712b9e74b2b842447a92fd77bc5d0525bd151c00) |
+
+A refused payment has no transaction to link: the network turns it down in simulation, so it is never sent. The test asks for it directly, skipping our own checks, and passes only if the wallet refuses.
+
+The live app uses the same code on mainnet, with the contracts listed above.
+
+## Post-quantum backup key (experimental)
+
+> This is **not in the live app**. It is code and tests for the next step.
+
+Passkeys use P-256 signatures, which a large quantum computer could one day forge. Stellar's Protocol 30 can check ML-DSA, a signature standard (NIST FIPS 204) built to resist that.
+
+[`src/stellar/ml_dsa.rs`](src/stellar/ml_dsa.rs) prepares a **backup key** of that kind for a Hie wallet:
+
+- The private key would stay on the user's device. The server only sees the public key and signatures.
+- An ML-DSA-65 public key is 1,952 bytes, too big for the wallet's 256-byte limit. So the wallet would store a 33-byte fingerprint, and the full key travels with each signature.
+- It signs the same 32-byte challenge a passkey signs, so the payment flow doesn't change.
+
+**What works today:** our code makes a signature in the exact format, and a verifier contract on Stellar's test network accepts it and refuses it after one changed bit. See the last transaction in the table above.
+
+**What is missing:** adding the key to a wallet, and a screen for it. It would also be a backup, not full protection: while the passkey can still sign alone, the wallet is only as strong as the passkey.
+
+The verifier contract is not ours. It is [Bellwether](https://github.com/UranusLin/bellwether) (MIT), another project in this hackathon.
 
 ## Run it
 
@@ -118,7 +176,7 @@ The tests make their own databases, so the PostgreSQL user must be allowed to cr
 DATABASE_URL=postgres://localhost/postgres HIE_DISABLE_WORKERS=1 cargo test --lib --tests
 ```
 
-Family, Split and Earn each also have a test that runs the whole feature against the real contracts on **Stellar's test network**: it makes wallets, signs with a software passkey, moves play money and, for Family, checks that the network refuses to go over the limit.
+Family, Split and Earn each also have a test that runs the whole feature on **Stellar's test network**: it makes wallets, signs with a software passkey, moves play money and, for Family, checks that the network refuses to go over the limit.
 
 ```bash
 export HIE_TEST_NETWORK=testnet HIE_DISABLE_WORKERS=1
@@ -127,6 +185,16 @@ export HIE_STELLAR_SOURCE_SECRET=S…   # it issues the play USDC
 export HIE_TEST_EARN_POOL=C…          # a Blend test pool for that USDC (Earn only)
 cargo test --lib the_test_network -- --ignored --test-threads=1
 ```
+
+The play USDC also needs its token contract: `stellar contract asset deploy --asset USDC:G…`.
+
+| Tests | What they check | Last run |
+|---|---|---|
+| Local | Sign-in, payments, limits, usernames, naira orders, split shares | 31 Dec 2026: 59 passed |
+| Family, test network | Limit, two takes at once, pause, new phone, removal, and that the wallet refuses to go over | 31 Dec 2026: passed |
+| Split, test network | Everyone is paid once and never more than the total | 31 Dec 2026: passed |
+| ML-DSA, test network | A good signature is accepted, a changed one refused | 31 Dec 2026: passed |
+| Earn, test network | Money goes into Blend and comes back | Needs a test pool, so not part of that run |
 
 ## API
 
@@ -158,6 +226,7 @@ The full list is in [`src/auth/routes.rs`](src/auth/routes.rs).
 - Hie holds the money for a moment in two cases: naira deposits reach our account before we forward them, and payments that need a memo pass through it, because a smart wallet can't attach one.
 - Money in Earn is not insured. Borrowers may fail to repay, or Blend's contracts may have a bug. Withdrawals wait if the whole pool is lent out.
 - Relaying USDC from other chains with Circle's CCTP is written, but the app doesn't offer it yet.
+- If you lose every device that holds your passkey, Hie can't recover the wallet. Passkeys saved to iCloud or Google come back when you sign in on a new phone.
 - There has been no independent security audit of Hie.
 
 ## Where things are

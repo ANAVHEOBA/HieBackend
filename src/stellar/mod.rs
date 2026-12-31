@@ -2,6 +2,7 @@ mod cctp;
 mod deployment;
 mod earn;
 mod family;
+mod ml_dsa;
 mod passkey;
 mod send;
 mod signer;

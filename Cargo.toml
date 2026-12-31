@@ -39,6 +39,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 argon2 = "0.6.0"
 password-hash = "0.6.1"
+fips204 = "0.5.2"
 
 [dev-dependencies]
 rpassword = "7"

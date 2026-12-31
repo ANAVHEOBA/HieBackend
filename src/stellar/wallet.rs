@@ -36,6 +36,8 @@ pub(crate) enum WalletError {
     NetworkUnavailable,
     SimulationFailed,
     SigningUnavailable,
+    /// A client-supplied ML-DSA public key or signature was the wrong size.
+    InvalidMlDsaKey,
 }
 
 impl WalletError {
@@ -44,6 +46,7 @@ impl WalletError {
             Self::InvalidSource => (StatusCode::BAD_REQUEST, "invalid_stellar_source"),
             Self::InvalidHash => (StatusCode::BAD_REQUEST, "invalid_deployment_hash"),
             Self::UnsupportedPasskey => (StatusCode::UNPROCESSABLE_ENTITY, "wallet_requires_es256"),
+            Self::InvalidMlDsaKey => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_ml_dsa_key"),
             Self::NotConfirmed => (StatusCode::CONFLICT, "deployment_not_confirmed"),
             Self::VerificationFailed => (
                 StatusCode::UNPROCESSABLE_ENTITY,
