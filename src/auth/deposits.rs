@@ -208,13 +208,12 @@ fn derive_evm(master: &[u8; 64], index: i32) -> anyhow::Result<(String, String)>
 /// USDC identifiers are from Circle's official contract-addresses page.
 struct AltChain {
     kind: &'static str,
-    name: &'static str,
 }
 
 const ALT_CHAINS: &[AltChain] = &[
-    AltChain { kind: "solana", name: "Solana" },
-    AltChain { kind: "sui", name: "Sui" },
-    AltChain { kind: "aptos", name: "Aptos" },
+    AltChain { kind: "solana" },
+    AltChain { kind: "sui" },
+    AltChain { kind: "aptos" },
 ];
 
 const SOLANA_RPC: &str = "https://api.mainnet-beta.solana.com";

@@ -12,12 +12,14 @@ This repository is the API, in Rust (axum, PostgreSQL). It prepares each payment
 
 ## For judges
 
-- **It is live on Stellar mainnet** with real USDC, at [usehie.xyz](https://usehie.xyz). Sign in with Google, make a passkey, and you have a smart wallet.
-- **The main idea:** give someone a limited amount from your wallet, taken with *their own* passkey. The limit is a rule inside the owner's wallet contract, so our server can't go over it.
-- **What is Stellar-specific:** OpenZeppelin smart accounts, passkey signatures checked on-chain, context rules, a spending-limit policy, Blend, and sponsored fees.
-- **See it work:** [the demo video](https://youtu.be/W5U40W7bHBE) shows the real app on Stellar's test network, with play money. Mum tries $2 and is refused, takes $1, and then the wallet refuses $1 more even when it is asked directly.
-- **Check it yourself:** [transactions you can open](#check-it-yourself), and tests that run the whole feature [against Stellar's test network](#test-it).
-- **What isn't finished** is listed under [What to know](#what-to-know).
+| What you score | Where to check it |
+|---|---|
+| **Working product** | Live on Stellar mainnet with real USDC: [usehie.xyz](https://usehie.xyz). [Demo video](https://youtu.be/W5U40W7bHBE). [Transactions you can open](#check-it-yourself). One command runs Family and Split on Stellar, **with no keys**: [`./scripts/check-on-stellar.sh`](#test-it) |
+| **Innovation** | A limit kept by the owner's wallet, and used with the family member's own passkey: [what is new here](#what-is-new-here) |
+| **Market fit** | [Who it is for](#who-it-is-for) |
+| **Code quality** | [Tests](#test-it), including races, replays and tampered payments. [How money is kept safe](#money-safety). [Where things are](#where-things-are) |
+
+**Not finished, or not ours:** see [What to know](#what-to-know). The post-quantum key is a test and is not in the app. We wrote no contracts of our own.
 
 | The owner sets a limit | Mum sees it at home | $51 is refused | $50 arrives |
 |:---:|:---:|:---:|:---:|
@@ -25,7 +27,32 @@ This repository is the API, in Rust (axum, PostgreSQL). It prepares each payment
 
 <sub>Real app screens with sample names and amounts.</sub>
 
-**Contents:** [What it does](#what-it-does) · [How it uses Stellar](#how-it-uses-stellar) · [Check it yourself](#check-it-yourself) · [Post-quantum backup key](#post-quantum-backup-key-experimental) · [Run it](#run-it) · [Test it](#test-it) · [API](#api) · [Money safety](#money-safety) · [What to know](#what-to-know)
+**Contents:** [Who it is for](#who-it-is-for) · [What is new here](#what-is-new-here) · [What it does](#what-it-does) · [How it uses Stellar](#how-it-uses-stellar) · [Check it yourself](#check-it-yourself) · [Post-quantum backup key](#post-quantum-backup-key-experimental) · [Run it](#run-it) · [Test it](#test-it) · [API](#api) · [Money safety](#money-safety) · [What to know](#what-to-know)
+
+## Who it is for
+
+**The person in a family who holds the money.** A daughter working in Lagos, or abroad, whose mum asks for money every week. Today she can send it again and again, or hand over her card and PIN and hope.
+
+**The person who asks.** Mum opens the app, sees what she can take, and takes it. She doesn't have to call and ask, and she never holds the key to everything.
+
+**Why dollars, and why Nigeria.** Nigeria ranks third in the world in [Chainalysis' 2026 crypto adoption index](https://www.chainalysis.com/blog/2026-global-crypto-adoption-index/). In its [2025 report on the region](https://www.chainalysis.com/blog/subsaharan-africa-crypto-adoption-2025/), Chainalysis says inflation and trouble getting foreign currency have made stablecoins attractive there.
+
+**What makes it usable for a parent:** Face ID instead of a seed phrase, no XLM to buy, and naira in from and out to a Nigerian bank account.
+
+## What is new here
+
+Shared wallets and spending limits are not new, and other teams work on family money too. This is what Hie does differently:
+
+| The usual way | Hie |
+|---|---|
+| The limit is a number in a company's database | The limit is a rule in the owner's own wallet contract. Our server can't go past it |
+| You share a card, a PIN or a key | Each person uses their own passkey, and it only opens what they were given |
+| You send the allowance first, and it is gone | The money stays with the owner until it is taken |
+| Taking access back means changing the key or the card | Pausing or removing someone is one approval on the wallet |
+
+The same idea also powers **Split Pay**: a link is a rule on the wallet with a fixed total and an end date, so money for ten people doesn't have to leave the wallet first.
+
+On Stellar, this joins OpenZeppelin's context rules and spending-limit policy with passkeys in a consumer app that is live on mainnet. The code is in [`src/stellar/family.rs`](src/stellar/family.rs) and [`src/stellar/split.rs`](src/stellar/split.rs).
 
 ## What it does
 
@@ -179,17 +206,17 @@ The tests make their own databases, so the PostgreSQL user must be allowed to cr
 DATABASE_URL=postgres://localhost/postgres HIE_DISABLE_WORKERS=1 cargo test --lib --tests
 ```
 
-Family, Split and Earn each also have a test that runs the whole feature on **Stellar's test network**: it makes wallets, signs with a software passkey, moves play money and, for Family, checks that the network refuses to go over the limit.
+### See it work on Stellar, with no keys
 
 ```bash
-export HIE_TEST_NETWORK=testnet HIE_DISABLE_WORKERS=1
-export HIE_STELLAR_SOURCE_ACCOUNT=G…  # a funded test account
-export HIE_STELLAR_SOURCE_SECRET=S…   # it issues the play USDC
-export HIE_TEST_EARN_POOL=C…          # a Blend test pool for that USDC (Earn only)
-cargo test --lib the_test_network -- --ignored --test-threads=1
+./scripts/check-on-stellar.sh
 ```
 
-The play USDC also needs its token contract: `stellar contract asset deploy --asset USDC:G…`.
+It makes a throwaway account on **Stellar's test network**, then runs Family access, Split Pay and the ML-DSA check with play money: real wallets, a software passkey, real transactions. For Family it also asks the wallet directly for more than the limit, skipping our own checks, and passes only if the wallet refuses. At the end it prints a link to every transaction it sent.
+
+You need Rust, the [Stellar CLI](https://developers.stellar.org/docs/tools/cli/install-cli), and either Docker or PostgreSQL. With your own PostgreSQL, set `DATABASE_URL`. The tests take about two minutes after the first build.
+
+Earn has a test like this too (`the_test_network_takes_savings_in_and_gives_them_back`). It isn't in the script because it needs a Blend pool set up for the play USDC, in `HIE_TEST_EARN_POOL`.
 
 | Tests | What they check | Last run |
 |---|---|---|
@@ -239,4 +266,5 @@ src/stellar/    wallets, payments, family rules, split rules, Earn: everything s
 src/auth/       endpoints, sessions, limits, background jobs
 migrations/     the database, applied on startup
 tests/          whole-API tests
+scripts/        check-on-stellar.sh: the features on the test network, in one command
 ```
